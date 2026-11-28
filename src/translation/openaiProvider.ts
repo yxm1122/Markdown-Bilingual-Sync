@@ -117,6 +117,11 @@ export interface OpenAIRetryInfo {
   delayMs?: number;
   /** HTTP 状态码；仅 HTTP 重试有值。 */
   status?: number;
+  /**
+   * 具体但脱敏的原因（错误分类/计数/状态码/已脱敏摘要）。
+   * 不得包含提示词、源文/译文正文、完整响应体、请求头或密钥。
+   */
+  detail?: string;
 }
 
 /** Provider 构造参数；getConfig 每次请求前调用，便于即时读取设置与密钥。 */
@@ -449,12 +454,14 @@ class ProviderRequestError extends Error {
    * @param message 已脱敏、可直接展示的错误文本。
    * @param retryable 是否值得原样重试（超时、429、5xx 等）。
    * @param retryWithHint 是否在重试时追加 RETRY_HINT（结构/未翻译校验失败）。
+   * @param detail 具体但脱敏的诊断原因；只放错误分类、计数与已脱敏摘要。
    */
   constructor(
     message: string,
     readonly retryable: boolean,
     readonly retryWithHint = false,
     readonly status?: number,
+    readonly detail?: string,
   ) {
     super(message);
     this.name = "OpenAIProviderError";
@@ -650,10 +657,20 @@ export function sanitizeRemoteMessage(
 }
 
 /**
- * 从错误响应体中提取可读信息：优先 error.message / message，否则按纯文本。
- * 所有分支都会经 sanitizeRemoteMessage 脱敏与截断。纯函数。
+ * 先精确遮盖当前配置密钥，再做通用脱敏与截断；用于 HTTP/网络错误文本。
+ * 不能只依赖 sk- 前缀规则：自定义网关可能回显任意形态的 Key。纯函数。
  */
-function extractRemoteError(body: string): string {
+function redactRemoteText(value: string, apiKey: string): string {
+  const key = typeof apiKey === "string" ? apiKey.trim() : "";
+  const masked = key ? value.split(key).join("***") : value;
+  return sanitizeRemoteMessage(masked);
+}
+
+/**
+ * 从错误响应体中提取可读信息：优先 error.message / message，否则按纯文本。
+ * 所有分支都会先精确遮盖当前 Key，再经 sanitizeRemoteMessage 脱敏与截断。纯函数。
+ */
+function extractRemoteError(body: string, apiKey: string): string {
   try {
     const parsed: unknown = JSON.parse(body);
     if (isRecord(parsed)) {
@@ -661,24 +678,46 @@ function extractRemoteError(body: string): string {
         isRecord(parsed.error) &&
         typeof parsed.error.message === "string"
       ) {
-        return sanitizeRemoteMessage(parsed.error.message);
+        return redactRemoteText(parsed.error.message, apiKey);
       }
       if (typeof parsed.message === "string") {
-        return sanitizeRemoteMessage(parsed.message);
+        return redactRemoteText(parsed.message, apiKey);
       }
     }
   } catch {
     /* 不是 JSON，按纯文本处理 */
   }
-  return sanitizeRemoteMessage(body, 320);
+  return redactRemoteText(body, apiKey);
+}
+
+/**
+ * 生成可写入日志的脱敏 HTTP 失败分类：只给状态码 + 固定分类，
+ * 不写入响应体或服务端原文，避免正文/密钥进入日志。纯函数。
+ */
+function describeHttpFailure(status: number): string {
+  const classification =
+    status === 408
+      ? "request timeout"
+      : status === 409
+        ? "conflict"
+        : status === 429
+          ? "rate limit"
+          : status >= 500
+            ? "server error"
+            : "http error";
+  return `HTTP ${status} ${classification}`;
 }
 
 /**
  * 构造带状态码提示的 HTTP 错误；仅 408/409/429/5xx 标记为可重试。
- * 错误信息中的远端细节会脱敏。纯函数。
+ * 错误信息中的远端细节会先精确遮盖当前 Key，再做通用脱敏。纯函数。
  */
-function createHttpError(status: number, body: string): ProviderRequestError {
-  const detail = extractRemoteError(body);
+function createHttpError(
+  status: number,
+  body: string,
+  apiKey: string,
+): ProviderRequestError {
+  const detail = extractRemoteError(body, apiKey);
   const hint =
     status === 401 || status === 403
       ? tError("translation.httpHintAuth")
@@ -702,6 +741,7 @@ function createHttpError(status: number, body: string): ProviderRequestError {
     RETRYABLE_STATUS.has(status),
     false,
     status,
+    describeHttpFailure(status),
   );
 }
 
@@ -762,10 +802,19 @@ function extractAssistantContent(body: string): string {
     throw new ProviderRequestError(
       tError("translation.nonJsonResponse"),
       false,
+      false,
+      undefined,
+      "non-JSON response body",
     );
   }
   if (!isRecord(parsed)) {
-    throw new ProviderRequestError(tError("translation.invalidResponseStructure"), false);
+    throw new ProviderRequestError(
+      tError("translation.invalidResponseStructure"),
+      false,
+      false,
+      undefined,
+      "invalid response structure",
+    );
   }
   if (isRecord(parsed.error) && typeof parsed.error.message === "string") {
     throw new ProviderRequestError(
@@ -807,6 +856,8 @@ function extractAssistantContent(body: string): string {
     tError("translation.emptyContent"),
     false,
     true,
+    undefined,
+    "empty assistant content",
   );
 }
 
@@ -845,6 +896,8 @@ function parseJsonPayload(content: string): unknown {
     tError("translation.invalidJsonContent"),
     false,
     true,
+    undefined,
+    "non-JSON response content",
   );
 }
 
@@ -981,6 +1034,9 @@ function parseReviewAnnotations(
     throw new ProviderRequestError(
       tError("translation.reviewTooLong"),
       false,
+      false,
+      undefined,
+      "review output too long",
     );
   }
   const parsed = parseJsonPayload(content);
@@ -994,6 +1050,8 @@ function parseReviewAnnotations(
       tError("translation.reviewInvalidJson"),
       false,
       true,
+      undefined,
+      "missing review annotations array",
     );
   }
   const requested = new Set(request.items.map((item) => item.id));
@@ -1064,6 +1122,8 @@ function parseReviewAnnotations(
       tError("translation.reviewInvalidJson"),
       false,
       true,
+      undefined,
+      "no valid review annotations",
     );
   }
   return drafts;
@@ -1090,6 +1150,7 @@ function assertNoUntranslatedSentences(
     ? /[^.!?\n。！？]+[.!?。！？]?/g
     : /[^.!?\n]+[.!?]?/g;
   const sources = new Map(requested.map((item) => [item.id, item.text]));
+  let untranslated = 0;
   for (const entry of result) {
     const source = sources.get(entry.id);
     if (!source) {
@@ -1111,13 +1172,18 @@ function assertNoUntranslatedSentences(
         ? visible.length >= 12 && cjk >= 8
         : visible.length >= 30 && spaces >= 4;
       if (substantial && entry.text.includes(sentence)) {
-        throw new ProviderRequestError(
-          tError("translation.untranslatedSentences"),
-          false,
-          true,
-        );
+        untranslated += 1;
       }
     }
+  }
+  if (untranslated > 0) {
+    throw new ProviderRequestError(
+      tError("translation.untranslatedSentences"),
+      false,
+      true,
+      undefined,
+      `untranslated source sentences: ${untranslated}`,
+    );
   }
 }
 
@@ -1130,7 +1196,13 @@ function assertNoUntranslatedSentences(
  */
 function parseResultItems(content: string): TranslationResultItem[] {
   if (PROMPT_ECHO_MARKERS.some((marker) => content.includes(marker))) {
-    throw new ProviderRequestError(ECHOED_PROMPT_ERROR, false, true);
+    throw new ProviderRequestError(
+      ECHOED_PROMPT_ERROR,
+      false,
+      true,
+      undefined,
+      "echoed system prompt",
+    );
   }
 
   const parsed = parseJsonPayload(content);
@@ -1140,7 +1212,13 @@ function parseResultItems(content: string): TranslationResultItem[] {
       Object.hasOwn(parsed, "targetLanguage") ||
       Object.hasOwn(parsed, "glossary"))
   ) {
-    throw new ProviderRequestError(ECHOED_REQUEST_ERROR, false, true);
+    throw new ProviderRequestError(
+      ECHOED_REQUEST_ERROR,
+      false,
+      true,
+      undefined,
+      "echoed request payload",
+    );
   }
   const rawItems = Array.isArray(parsed)
     ? parsed
@@ -1152,6 +1230,8 @@ function parseResultItems(content: string): TranslationResultItem[] {
       tError("translation.missingItems"),
       false,
       true,
+      undefined,
+      "missing items array",
     );
   }
 
@@ -1166,6 +1246,8 @@ function parseResultItems(content: string): TranslationResultItem[] {
         tError("translation.invalidItems"),
         false,
         true,
+        undefined,
+        "invalid item entries",
       );
     }
     results.push({ id: raw.id, text: raw.text });
@@ -1236,6 +1318,8 @@ function assertTranslationsChanged(
       tError("translation.echoedSource", { count: substantialUnchanged }),
       false,
       true,
+      undefined,
+      `unchanged substantive blocks: ${substantialUnchanged}`,
     );
   }
 }
@@ -1425,6 +1509,54 @@ function formatValidationHint(
   )}. Return exactly one non-empty text for each requested id: ${JSON.stringify(
     requestedIds,
   )}.`;
+}
+
+/**
+ * 生成校验重试的安全摘要：只给结构问题计数与固定错误分类。
+ * 不写入源文/译文正文、完整响应体或 id 列表，供日志与任务详情使用。纯函数。
+ */
+function summarizeValidationRetryDetail(
+  requested: readonly TranslationItem[],
+  result: readonly TranslationResultItem[],
+  error: unknown,
+): string {
+  const expected = new Set(requested.map((item) => item.id));
+  const seen = new Set<string>();
+  let unexpected = 0;
+  let duplicates = 0;
+  let empty = 0;
+  for (const entry of result) {
+    if (!expected.has(entry.id)) {
+      unexpected += 1;
+      continue;
+    }
+    if (seen.has(entry.id)) {
+      duplicates += 1;
+      continue;
+    }
+    seen.add(entry.id);
+    if (typeof entry.text !== "string" || !entry.text.trim()) {
+      empty += 1;
+    }
+  }
+  const missing = requested.filter((item) => !seen.has(item.id)).length;
+  const problems: string[] = [];
+  if (missing > 0) {
+    problems.push(`missing ${missing} block(s)`);
+  }
+  if (unexpected > 0) {
+    problems.push(`unexpected ${unexpected} block(s)`);
+  }
+  if (duplicates > 0) {
+    problems.push(`duplicate ${duplicates} block(s)`);
+  }
+  if (empty > 0) {
+    problems.push(`empty ${empty} block(s)`);
+  }
+  if (problems.length === 0 && error instanceof ProviderRequestError && error.detail) {
+    problems.push(error.detail);
+  }
+  return problems.length > 0 ? problems.join("; ") : "validation failed";
 }
 
 /**
@@ -1736,7 +1868,7 @@ export class OpenAITranslationProvider implements TranslationProvider {
       );
       const responseText = await response.text();
       if (!response.ok) {
-        throw createHttpError(response.status, responseText);
+        throw createHttpError(response.status, responseText, config.apiKey);
       }
       this.notifyResponse(responseText);
       const content = extractAssistantContent(responseText).trim();
@@ -1752,22 +1884,28 @@ export class OpenAITranslationProvider implements TranslationProvider {
         throw new Error(tError("common.translationCancelled"));
       }
       if (timedOut) {
+        const seconds = Math.round(config.timeoutMs / 1000);
         throw new ProviderRequestError(
-          tError("translation.requestTimeout", {
-            seconds: Math.round(config.timeoutMs / 1000),
-          }),
+          tError("translation.requestTimeout", { seconds }),
           true,
+          false,
+          undefined,
+          `timeout after ${seconds}s`,
         );
       }
       if (error instanceof ProviderRequestError) {
         throw error;
       }
       const message = error instanceof Error ? error.message : String(error);
+      const safeMessage = redactRemoteText(message, config.apiKey);
       throw new ProviderRequestError(
         tError("translation.connectionFailed", {
-          message: sanitizeRemoteMessage(message),
+          message: safeMessage,
         }),
         true,
+        false,
+        undefined,
+        `network error: ${sanitizeRemoteMessage(safeMessage, 160)}`,
       );
     } finally {
       clearTimeout(timeout);
@@ -1844,6 +1982,10 @@ export class OpenAITranslationProvider implements TranslationProvider {
             attempt: attempt + 2,
             batchSize: request.items.length,
             itemIds: request.items.map((item) => item.id),
+            detail:
+              error instanceof ProviderRequestError
+                ? (error.detail ?? "invalid review response")
+                : "invalid review response",
           });
           continue;
         }
@@ -1930,7 +2072,7 @@ export class OpenAITranslationProvider implements TranslationProvider {
       );
       const responseText = await response.text();
       if (!response.ok) {
-        throw createHttpError(response.status, responseText);
+        throw createHttpError(response.status, responseText, config.apiKey);
       }
       this.notifyResponse(responseText);
       const content = extractAssistantContent(responseText).trim();
@@ -1952,9 +2094,13 @@ export class OpenAITranslationProvider implements TranslationProvider {
         throw new Error(tError("common.translationCancelled"));
       }
       if (timedOut) {
+        const seconds = Math.round(config.timeoutMs / 1000);
         throw new ProviderRequestError(
-          tError("translation.summaryTimeout", { seconds: Math.round(config.timeoutMs / 1000) }),
+          tError("translation.summaryTimeout", { seconds }),
           true,
+          false,
+          undefined,
+          `timeout after ${seconds}s`,
         );
       }
       if (error instanceof ProviderRequestError) {
@@ -1962,9 +2108,13 @@ export class OpenAITranslationProvider implements TranslationProvider {
       }
       const message =
         error instanceof Error ? error.message : String(error);
+      const safeMessage = redactRemoteText(message, config.apiKey);
       throw new ProviderRequestError(
-        tError("translation.summaryConnectionFailed", { message: sanitizeRemoteMessage(message) }),
+        tError("translation.summaryConnectionFailed", { message: safeMessage }),
         true,
+        false,
+        undefined,
+        `network error: ${sanitizeRemoteMessage(safeMessage, 160)}`,
       );
     } finally {
       clearTimeout(timeout);
@@ -2098,6 +2248,11 @@ export class OpenAITranslationProvider implements TranslationProvider {
             itemIds,
             delayMs: this.retryDelayMs,
             ...(error.status !== undefined ? { status: error.status } : {}),
+            detail:
+              error.detail ??
+              (error.status !== undefined
+                ? `HTTP ${error.status}`
+                : "HTTP request failed"),
           });
           await delay(this.retryDelayMs, signal);
           continue;
@@ -2113,6 +2268,7 @@ export class OpenAITranslationProvider implements TranslationProvider {
             attempt: requestAttempt + 1,
             batchSize: batch.length,
             itemIds,
+            detail: error.detail ?? "validation failed",
           });
           continue;
         }
@@ -2135,6 +2291,7 @@ export class OpenAITranslationProvider implements TranslationProvider {
             attempt: requestAttempt + 1,
             batchSize: batch.length,
             itemIds,
+            detail: summarizeValidationRetryDetail(batch, batchResults, error),
           });
           continue;
         }
@@ -2163,11 +2320,23 @@ export class OpenAITranslationProvider implements TranslationProvider {
       }
       if (hints.length > 0) {
         extraHint = hints.join("\n");
+        const detailParts: string[] = [];
+        if (missingProtected.length > 0) {
+          detailParts.push(
+            `missing ${missingProtected.length} protected token(s)`,
+          );
+        }
+        if (missingGlossary.length > 0) {
+          detailParts.push(
+            `missing ${missingGlossary.length} glossary target(s)`,
+          );
+        }
         this.notifyRequestRetry(request, {
           reasons: retryReasons,
           attempt: requestAttempt + 1,
           batchSize: batch.length,
-            itemIds,
+          itemIds,
+          detail: detailParts.join("; "),
         });
         continue;
       }
@@ -2220,7 +2389,7 @@ export class OpenAITranslationProvider implements TranslationProvider {
       const responseText = await response.text();
 
       if (!response.ok) {
-        throw createHttpError(response.status, responseText);
+        throw createHttpError(response.status, responseText, config.apiKey);
       }
       this.notifyResponse(responseText);
       return parseResultItems(extractAssistantContent(responseText));
@@ -2229,9 +2398,13 @@ export class OpenAITranslationProvider implements TranslationProvider {
         throw new Error(tError("common.translationCancelled"));
       }
       if (timedOut) {
+        const seconds = Math.round(config.timeoutMs / 1000);
         throw new ProviderRequestError(
-          tError("translation.requestTimeout", { seconds: Math.round(config.timeoutMs / 1000) }),
+          tError("translation.requestTimeout", { seconds }),
           true,
+          false,
+          undefined,
+          `timeout after ${seconds}s`,
         );
       }
       if (error instanceof ProviderRequestError) {
@@ -2239,9 +2412,13 @@ export class OpenAITranslationProvider implements TranslationProvider {
       }
       const message =
         error instanceof Error ? error.message : String(error);
+      const safeMessage = redactRemoteText(message, config.apiKey);
       throw new ProviderRequestError(
-        tError("translation.connectionFailed", { message: sanitizeRemoteMessage(message) }),
+        tError("translation.connectionFailed", { message: safeMessage }),
         true,
+        false,
+        undefined,
+        `network error: ${sanitizeRemoteMessage(safeMessage, 160)}`,
       );
     } finally {
       clearTimeout(timeout);

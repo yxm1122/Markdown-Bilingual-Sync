@@ -109,6 +109,20 @@ export const UI_TEXT = {
     glossaryWorkspaceDescription:
       "Stored as .mbs-glossary.json in the workspace root",
     glossaryNoWorkspace: "Open a folder before editing a workspace glossary.",
+    translationSettingsTitle: "Translation settings and maintenance",
+    translationSettingsPlaceholder:
+      "Choose a translation setting or maintenance action",
+    translationSettingsApiKeyDescription:
+      "Stored per provider in SecretStorage; never written to settings",
+    translationSettingsOpenCacheFolder: "Open translation cache folder",
+    translationSettingsClearCurrentCache:
+      "Clear the current file translation cache…",
+    translationSettingsClearAllCaches: "Clear all translation caches…",
+    manageGlossariesTitle: "Manage glossaries",
+    batchOperationsTitle: "Batch operations",
+    batchOperationsPlaceholder: "Choose a batch operation",
+    batchOperationsTranslate: "Batch translate folder…",
+    batchOperationsExport: "Batch export folder…",
   },
   // Language Model Tools: invocation messages and write confirmations.
   agent: {

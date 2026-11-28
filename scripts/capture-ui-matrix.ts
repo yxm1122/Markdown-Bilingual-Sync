@@ -25,6 +25,7 @@ const profileDir = path.join(projectRoot, "tmp", `edge-matrix-${process.pid}`);
 const port = Number(process.env.UI_MATRIX_PORT || 9455);
 const viewport = { width: 1440, height: 960 };
 const narrowViewport = { width: 900, height: 900 };
+const compactViewport = { width: 480, height: 900 };
 const themes: StaticTheme[] = ["dark", "light", "hc"];
 const layouts = ["columns", "stacked", "split"] as const;
 const modes = ["bilingual", "source", "target"] as const;
@@ -348,11 +349,86 @@ class Page {
     await sleep(40);
   }
 
+  /** Dispatch real pointer events so mousedown-before-click regressions are exercised. */
+  async pointerClick(selector: string): Promise<void> {
+    const point = await this.evaluate<{ x: number; y: number }>(
+      `(() => {
+        const node = document.querySelector(${quote(selector)});
+        if (!node) throw new Error("missing " + ${quote(selector)});
+        node.scrollIntoView({ block: "nearest", inline: "nearest" });
+        const rect = node.getBoundingClientRect();
+        return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+      })()`,
+    );
+    await this.cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", ...point });
+    await this.cdp.send("Input.dispatchMouseEvent", {
+      type: "mousePressed", ...point, button: "left", clickCount: 1,
+    });
+    await this.cdp.send("Input.dispatchMouseEvent", {
+      type: "mouseReleased", ...point, button: "left", clickCount: 1,
+    });
+  }
+
+  async verifyMenuToggle(): Promise<void> {
+    const toolbar = '.pv-toolbar-actions button:has(.codicon-ellipsis)';
+    const block = '.pv-block .pv-block-actions .pv-action';
+    await this.pointerClick(toolbar);
+    await this.waitFor("document.querySelector('.menu')");
+    await this.pointerClick(toolbar);
+    await this.waitFor("!document.querySelector('.menu')");
+    await this.evaluate(`document.querySelector(".pv-block")?.classList.add("is-demo-hover")`);
+    await this.pointerClick(block);
+    await this.waitFor("document.querySelector('.menu')");
+    await this.pointerClick(block);
+    await this.waitFor("!document.querySelector('.menu')");
+    await this.pointerClick(toolbar);
+    await this.waitFor("document.querySelector('.menu')");
+    await this.pointerClick(".pv-file-title");
+    await this.waitFor("!document.querySelector('.menu')");
+    await this.pointerClick(toolbar);
+    await this.waitFor("document.querySelector('.menu')");
+    await this.cdp.send("Input.dispatchKeyEvent", {
+      type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27,
+    });
+    await this.cdp.send("Input.dispatchKeyEvent", {
+      type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27,
+    });
+    await this.waitFor("!document.querySelector('.menu')");
+  }
+
   async dismissToasts(): Promise<void> {
     await this.evaluate(
       `document.querySelectorAll(".toast-close").forEach((button) => button.click())`,
     );
     await sleep(30);
+  }
+
+  /** Keep normal split-editor widths on one row; wrap only when content needs it. */
+  async verifyCompactToolbar(expectSameRow: boolean): Promise<void> {
+    const layout = await this.evaluate<{
+      width: number; sameRow: boolean; codes: string[]; clipped: boolean;
+    }>(
+      `(() => {
+        const file = document.querySelector(".pv-file").getBoundingClientRect();
+        const actions = document.querySelector(".pv-toolbar-actions").getBoundingClientRect();
+        const bar = document.querySelector(".pv-langbar");
+        const bounds = bar.getBoundingClientRect();
+        const codes = Array.from(bar.querySelectorAll(".pv-lang-code"));
+        return {
+          width: window.innerWidth,
+          sameRow: Math.max(file.top, actions.top) < Math.min(file.bottom, actions.bottom),
+          codes: codes.map((node) => node.textContent),
+          clipped: codes.some((node) => {
+            const rect = node.getBoundingClientRect();
+            return rect.left < bounds.left - 1 || rect.right > bounds.right + 1;
+          }) || Boolean(bar.querySelector(".pv-lang-name, .pv-lang-role")),
+        };
+      })()`,
+    );
+    if ((expectSameRow && !layout.sameRow) || layout.clipped ||
+        layout.codes.join(" → ") !== "en → zh-CN") {
+      throw new Error(`Compact toolbar regression: ${JSON.stringify(layout)}`);
+    }
   }
 
   async shot(theme: StaticTheme, state: string): Promise<ShotRecord> {
@@ -787,6 +863,8 @@ async function main(): Promise<void> {
       records.push(await page.shot(theme, "block-menu"));
       console.log("  ✓ block-menu");
       await page.closeMenu();
+      await page.verifyMenuToggle();
+      console.log("  ✓ menu-toggle (real pointer / outside / Escape)");
 
       await page.click(".pv-toolbar-actions .pv-icon-button");
       await page.waitFor("document.querySelector('.pv-selection-bar')");
@@ -832,6 +910,16 @@ async function main(): Promise<void> {
       await page.viewport(narrowViewport.width, narrowViewport.height);
       records.push(await page.shot(theme, "narrow"));
       console.log("  ✓ narrow");
+      await page.viewport(820, compactViewport.height);
+      await page.verifyCompactToolbar(true);
+      await page.viewport(640, compactViewport.height);
+      await page.verifyCompactToolbar(true);
+      records.push(await page.shot(theme, "language-direction-medium"));
+      console.log("  ✓ language-direction-medium (820/640px same row)");
+      await page.viewport(compactViewport.width, compactViewport.height);
+      await page.verifyCompactToolbar(false);
+      records.push(await page.shot(theme, "language-direction-compact"));
+      console.log("  ✓ language-direction-compact");
       await page.viewport(viewport.width, viewport.height);
 
       await page.navigate(emptyUrl(theme));

@@ -111,6 +111,18 @@ export const UI_TEXT = {
     glossaryWorkspace: "工作区术语表",
     glossaryWorkspaceDescription: "保存在工作区根目录的 .mbs-glossary.json",
     glossaryNoWorkspace: "请先打开一个文件夹，再编辑工作区术语表。",
+    translationSettingsTitle: "翻译设置与维护",
+    translationSettingsPlaceholder: "选择翻译设置或维护操作",
+    translationSettingsApiKeyDescription:
+      "按 Provider 保存在 SecretStorage，不写入设置",
+    translationSettingsOpenCacheFolder: "打开译文缓存目录",
+    translationSettingsClearCurrentCache: "清理当前文件译文缓存…",
+    translationSettingsClearAllCaches: "清除所有译文缓存…",
+    manageGlossariesTitle: "管理术语表",
+    batchOperationsTitle: "批量操作",
+    batchOperationsPlaceholder: "选择批量操作",
+    batchOperationsTranslate: "批量翻译目录…",
+    batchOperationsExport: "批量导出目录…",
   },
   // Language Model Tools：调用提示与写入确认文案。
   agent: {

@@ -7,6 +7,7 @@ import type {
   TranslationProgress,
   TranslationProvider,
   TranslationRequest,
+  TranslationRetryInfo,
 } from "../src/translation/types";
 
 function item(id: string, text: string): TranslationItem {
@@ -403,5 +404,107 @@ describe("BatchTranslationCoordinator", () => {
     await expect(pending).rejects.toThrow(/已取消/);
     await new Promise((resolve) => setTimeout(resolve, 30));
     expect(delegateCalls).toBe(0);
+  });
+
+  it("routes retry diagnostics back to each call with original ids and no double counting", async () => {
+    let delegateCalls = 0;
+    const delegate: TranslationProvider = {
+      id: "fake",
+      label: "Fake",
+      async translate(requested, _signal, _progress, onChunk) {
+        delegateCalls += 1;
+        const results = requested.items.map((entry) => ({
+          id: entry.id,
+          text: `译:${entry.text}`,
+        }));
+        // 合并请求的重试只发生一次，但覆盖两个文件的块。
+        requested.onRetry?.({
+          reasons: ["http"],
+          attempt: 2,
+          batchSize: requested.items.length,
+          itemIds: requested.items.map((entry) => entry.id),
+          status: 429,
+          delayMs: 0,
+          detail: "HTTP 429 rate limit",
+        });
+        await onChunk?.(results, results.length, requested.items.length);
+        return results;
+      },
+    };
+    const coordinator = new BatchTranslationCoordinator(delegate, {
+      flushDelayMs: 0,
+    });
+    const retriesA: TranslationRetryInfo[] = [];
+    const retriesB: TranslationRetryInfo[] = [];
+
+    await Promise.all([
+      coordinator.translate({
+        ...request([item("a1", "A1"), item("a2", "A2")]),
+        onRetry: (info) => retriesA.push(info),
+      }),
+      coordinator.translate({
+        ...request([item("b1", "B1")]),
+        onRetry: (info) => retriesB.push(info),
+      }),
+    ]);
+
+    expect(delegateCalls).toBe(1);
+    expect(retriesA).toHaveLength(1);
+    expect(retriesB).toHaveLength(1);
+    expect(retriesA[0]?.reasons).toEqual(["http"]);
+    expect(retriesA[0]?.attempt).toBe(2);
+    expect(retriesA[0]?.status).toBe(429);
+    expect(retriesA[0]?.detail).toBe("HTTP 429 rate limit");
+    expect([...(retriesA[0]?.itemIds ?? [])].sort()).toEqual(["a1", "a2"]);
+    expect(retriesB[0]?.itemIds).toEqual(["b1"]);
+    // 每个任务只看到一次重试，不会因为合并批次被重复计数。
+    expect(retriesA).toHaveLength(1);
+    expect(retriesB).toHaveLength(1);
+  });
+
+  it("does not report a retry to calls whose blocks are not involved", async () => {
+    const delegate: TranslationProvider = {
+      id: "fake",
+      label: "Fake",
+      async translate(requested, _signal, _progress, onChunk) {
+        const results = requested.items.map((entry) => ({
+          id: entry.id,
+          text: `译:${entry.text}`,
+        }));
+        const firstId = requested.items[0]?.id;
+        if (firstId) {
+          // 重复同一个复合 id 也只应通知一次；未命中的调用完全不通知。
+          requested.onRetry?.({
+            reasons: ["validation"],
+            attempt: 2,
+            batchSize: requested.items.length,
+            itemIds: [firstId, firstId],
+            detail: "missing 1 block(s)",
+          });
+        }
+        await onChunk?.(results, results.length, requested.items.length);
+        return results;
+      },
+    };
+    const coordinator = new BatchTranslationCoordinator(delegate, {
+      flushDelayMs: 0,
+    });
+    const retriesA: TranslationRetryInfo[] = [];
+    const retriesB: TranslationRetryInfo[] = [];
+
+    await Promise.all([
+      coordinator.translate({
+        ...request([item("a1", "A1")]),
+        onRetry: (info) => retriesA.push(info),
+      }),
+      coordinator.translate({
+        ...request([item("b1", "B1")]),
+        onRetry: (info) => retriesB.push(info),
+      }),
+    ]);
+
+    expect(retriesA).toHaveLength(1);
+    expect(retriesA[0]?.itemIds).toEqual(["a1"]);
+    expect(retriesB).toHaveLength(0);
   });
 });

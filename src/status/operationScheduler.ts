@@ -13,6 +13,7 @@
  */
 import type * as vscode from "vscode";
 import { UI_TEXT } from "../i18n";
+import type { TranslationRetryInfo } from "../translation/types";
 import {
   failedTaskPatch,
   type TaskOperation,
@@ -20,6 +21,12 @@ import {
   type TranslationTaskMonitor,
   type TranslationTaskStatus,
 } from "./taskMonitor";
+import {
+  formatRetryCountLogLine,
+  formatRetryLogLine,
+  formatTaskLogLine,
+  type TaskLogIdentity,
+} from "./retryDiagnostics";
 
 /** runner 可上报的进度字段，直接映射到任务视图。 */
 export interface OperationReport {
@@ -29,12 +36,16 @@ export interface OperationReport {
   failed?: number;
 }
 
-/** runner 执行上下文：取消信号 + 进度上报。 */
+/** runner 执行上下文：取消信号 + 进度上报 + 重试诊断。 */
 export interface OperationRunContext {
   readonly signal: AbortSignal;
   report(patch: OperationReport): void;
-  /** 记录一次 Provider 自动重试；用于任务悬浮详情。 */
-  recordRetry(count?: number): void;
+  /**
+   * 记录 Provider 自动重试；用于任务悬浮详情与输出日志。
+   * 传 TranslationRetryInfo 记 1 次并保留原因/attempt/status 等细节；
+   * 传数字（含省略参数）按旧语义累加次数。诊断失败不得影响翻译。
+   */
+  recordRetry(infoOrCount?: TranslationRetryInfo | number): void;
 }
 
 /** 任务最终状态（不含活动态）。 */
@@ -85,10 +96,19 @@ export interface EnqueuedOperation<T = unknown> {
 interface ScheduledTask {
   taskId: number;
   key: string;
+  /** 日志用的展示标签与操作类型。 */
+  label: string;
+  operation: TaskOperation;
   controller: AbortController;
   run: (context: OperationRunContext) => Promise<OperationOutcome<unknown> | void>;
   resolve: (settlement: OperationSettlement<unknown>) => void;
   cancelled: boolean;
+  /** 实际启动时间；排队中就被取消时没有值。 */
+  startedAt?: number;
+  /** 当前累计自动重试次数。 */
+  retries: number;
+  /** 结束日志是否已写过；重复结算路径只记一次。 */
+  loggedEnd: boolean;
 }
 
 /** 判定来自 SyncService 的取消错误，避免 status 模块直接依赖 sync 模块。 */
@@ -115,10 +135,13 @@ export class OperationScheduler {
   /**
    * @param monitor 任务状态表
    * @param getLimit 任务级并发上限读取器；非有限值回退 8
+   * @param writeLog 可选的输出回调（通常传 output.appendLine）；缺省不写日志。
+   *   回调抛错会被吞掉，绝不影响任务状态与翻译结果。
    */
   constructor(
     private readonly monitor: TranslationTaskMonitor,
     private readonly getLimit: () => number,
+    private readonly writeLog?: (line: string) => void,
   ) {}
 
   /**
@@ -140,16 +163,23 @@ export class OperationScheduler {
     const item: ScheduledTask = {
       taskId,
       key: request.uri ? request.uri.toString() : `operation:${taskId}`,
+      label: request.label,
+      operation: request.operation,
       controller,
       run: request.run as (
         context: OperationRunContext,
       ) => Promise<OperationOutcome<unknown> | void>,
       resolve,
       cancelled: false,
+      retries: 0,
+      loggedEnd: false,
     };
     this.monitor.registerCancel(taskId, () => this.handleCancel(item));
+    this.logQueued(item);
     if (this.disposed) {
-      item.resolve(this.settleCancelled(item, "cancelled"));
+      const settlement = this.settleCancelled(item, "cancelled");
+      item.resolve(settlement);
+      this.logEnd(item, settlement);
     } else {
       this.pending.push(item);
     }
@@ -183,7 +213,9 @@ export class OperationScheduler {
       this.monitor.finish(item.taskId, "cancelled", {
         phase: UI_TEXT.taskPanel.phases.cancelled,
       });
-      item.resolve({ status: "cancelled" });
+      const settlement: OperationSettlement<unknown> = { status: "cancelled" };
+      item.resolve(settlement);
+      this.logEnd(item, settlement);
     }
     this.pending.length = 0;
     this.running.clear();
@@ -220,18 +252,22 @@ export class OperationScheduler {
   /** 标记任务开始并异步执行；结束时统一 finish、resolve 并继续调度。 */
   private start(item: ScheduledTask): void {
     if (item.cancelled || item.controller.signal.aborted) {
-      item.resolve(this.settleCancelled(item, "cancelled"));
+      const settlement = this.settleCancelled(item, "cancelled");
+      item.resolve(settlement);
+      this.logEnd(item, settlement);
       return;
     }
     this.running.set(item.taskId, item);
     this.runningKeys.add(item.key);
+    item.startedAt = Date.now();
     this.monitor.start(item.taskId);
+    this.logStart(item);
 
     const context: OperationRunContext = {
       signal: item.controller.signal,
       report: (patch) => this.monitor.update(item.taskId, patch),
-      recordRetry: (count = 1) =>
-        this.monitor.recordRetry(item.taskId, count),
+      recordRetry: (infoOrCount) =>
+        this.recordTaskRetry(item, infoOrCount),
     };
 
     void (async () => {
@@ -255,6 +291,7 @@ export class OperationScheduler {
         this.running.delete(item.taskId);
         this.runningKeys.delete(item.key);
         item.resolve(settlement);
+        this.logEnd(item, settlement);
         this.pump();
       }
     })();
@@ -320,5 +357,107 @@ export class OperationScheduler {
     this.monitor.finish(item.taskId, "cancelled", {
       phase: UI_TEXT.taskPanel.phases.cancelled,
     });
+    this.logEnd(item, { status: "cancelled" });
+  }
+
+  // ---- 输出日志 ----
+
+  /**
+   * 记录一次重试：对象消息按 1 次计数并带具体原因；数字（含省略参数）
+   * 按旧语义累加次数。日志调用失败只吞掉，不影响任务。
+   */
+  private recordTaskRetry(
+    item: ScheduledTask,
+    infoOrCount?: TranslationRetryInfo | number,
+  ): void {
+    // 任务已结束后到达的迟到诊断不再计数，避免 end 行与 retry 行不一致。
+    if (item.loggedEnd) {
+      return;
+    }
+    if (typeof infoOrCount === "number" || infoOrCount === undefined) {
+      const count =
+        infoOrCount === undefined
+          ? 1
+          : Number.isFinite(infoOrCount)
+            ? Math.max(0, Math.trunc(infoOrCount))
+            : 0;
+      if (count === 0) {
+        return;
+      }
+      item.retries += count;
+      this.monitor.recordRetry(item.taskId, count);
+      this.logLine(
+        formatRetryCountLogLine({
+          ...this.logIdentity(item),
+          retryIndex: item.retries,
+          count,
+        }),
+      );
+      return;
+    }
+    item.retries += 1;
+    this.monitor.recordRetry(item.taskId, 1);
+    this.logLine(
+      formatRetryLogLine({
+        ...this.logIdentity(item),
+        retryIndex: item.retries,
+        info: infoOrCount,
+      }),
+    );
+  }
+
+  private logIdentity(item: ScheduledTask): TaskLogIdentity {
+    return {
+      taskId: item.taskId,
+      label: item.label,
+      ...(item.operation ? { operation: item.operation } : {}),
+    };
+  }
+
+  private logQueued(item: ScheduledTask): void {
+    this.logLine(
+      formatTaskLogLine({ ...this.logIdentity(item), event: "queued" }),
+    );
+  }
+
+  private logStart(item: ScheduledTask): void {
+    this.logLine(
+      formatTaskLogLine({ ...this.logIdentity(item), event: "start" }),
+    );
+  }
+
+  /** 写结束日志；重复结算（取消 + runner 收尾）只记一次。 */
+  private logEnd(
+    item: ScheduledTask,
+    settlement: OperationSettlement<unknown>,
+  ): void {
+    if (item.loggedEnd) {
+      return;
+    }
+    item.loggedEnd = true;
+    const elapsedMs =
+      item.startedAt !== undefined ? Date.now() - item.startedAt : undefined;
+    this.logLine(
+      formatTaskLogLine({
+        ...this.logIdentity(item),
+        event: "end",
+        status: settlement.status,
+        ...(elapsedMs !== undefined ? { elapsedMs } : {}),
+        retries: item.retries,
+        ...(settlement.error ? { error: settlement.error } : {}),
+      }),
+    );
+  }
+
+  /** 写一行输出日志；未配置 logger 或回调抛错都不影响任务。 */
+  private logLine(line: string): void {
+    if (!this.writeLog) {
+      return;
+    }
+    try {
+      this.writeLog(line);
+    } catch {
+      /* 日志失败不得影响任务状态与翻译 */
+    }
   }
 }

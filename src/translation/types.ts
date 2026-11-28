@@ -243,16 +243,23 @@ export interface ReviewRequest {
   onRetry?: TranslationRetryReporter;
 }
 
-/** Provider 自动重试的诊断信息；用于任务悬浮详情。 */
+/** Provider 自动重试的诊断信息；用于任务悬浮详情与输出日志。 */
 export interface TranslationRetryInfo {
   reasons: readonly string[];
-  /** 即将发出的尝试序号（1 基）。 */
+  /** 即将发出的尝试序号（1 基，首次请求为 1；首试失败后的重试为 2）。 */
   attempt: number;
   batchSize?: number;
   /** 本次重试涉及的块 id；合并请求中为复合 id。 */
   itemIds?: readonly string[];
   delayMs?: number;
   status?: number;
+  /**
+   * 具体但脱敏的原因，例如 timeout、network error、HTTP 429 rate limit、
+   * missing 2 block(s)、missing 3 protected token(s)、2 glossary target(s)。
+   * 只允许错误分类、计数、状态码和已脱敏摘要；不得包含提示词/源文/译文正文、
+   * 完整响应体、请求头或密钥。可选，旧生产者可以不提供。
+   */
+  detail?: string;
 }
 
 /** Provider 自动重试回调；回调异常不得影响翻译。 */

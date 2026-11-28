@@ -1,5 +1,5 @@
 /** 测试：OpenAI 兼容 Provider 的请求、解析与防护。 */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   OpenAITranslationProvider,
   buildReviewSystemPrompt,
@@ -1000,7 +1000,13 @@ describe("OpenAITranslationProvider", () => {
       { id: "b1", text: "下面的表格汇总了状态。" },
     ]);
     expect(retries).toEqual([
-      { reasons: ["glossary"], attempt: 2, batchSize: 1, itemIds: ["b1"] },
+      {
+        reasons: ["glossary"],
+        attempt: 2,
+        batchSize: 1,
+        itemIds: ["b1"],
+        detail: "missing 1 glossary target(s)",
+      },
     ]);
   });
 
@@ -1040,7 +1046,13 @@ describe("OpenAITranslationProvider", () => {
     expect(annotations).toHaveLength(1);
     expect(annotations[0]?.id).toBe("b1");
     expect(retries).toEqual([
-      { reasons: ["review-parse"], attempt: 2, batchSize: 1, itemIds: ["b1"] },
+      {
+        reasons: ["review-parse"],
+        attempt: 2,
+        batchSize: 1,
+        itemIds: ["b1"],
+        detail: "no valid review annotations",
+      },
     ]);
   });
 
@@ -1070,6 +1082,7 @@ describe("OpenAITranslationProvider", () => {
         itemIds: ["b1"],
         delayMs: 0,
         status: 500,
+        detail: "HTTP 500 server error",
       },
     ]);
 
@@ -1094,8 +1107,209 @@ describe("OpenAITranslationProvider", () => {
       request([item("b1", "Translate this.")]),
     );
     expect(validationRetries).toEqual([
-      { reasons: ["validation"], attempt: 2, batchSize: 1, itemIds: ["b1"] },
+      {
+        reasons: ["validation"],
+        attempt: 2,
+        batchSize: 1,
+        itemIds: ["b1"],
+        detail: "missing 1 block(s)",
+      },
     ]);
+  });
+
+  it("reports a sanitized network retry detail with the physical attempt", async () => {
+    const retries: OpenAIRetryInfo[] = [];
+    const secret = "k9!weird_Key-42";
+    const { provider } = configuredProvider(
+      async () => {
+        throw new Error(
+          `fetch failed for https://gw.example/v1?key=${secret} (Bearer ${secret})`,
+        );
+      },
+      { apiKey: secret },
+      undefined,
+      undefined,
+      (info) => retries.push(info),
+    );
+
+    await expect(
+      provider.translate(request([item("b1", "Translate this.")])),
+    ).rejects.toThrow();
+
+    expect(retries).toHaveLength(1);
+    expect(retries[0]?.reasons).toEqual(["http"]);
+    expect(retries[0]?.attempt).toBe(2);
+    expect(retries[0]?.detail).toContain("network error");
+    const serialized = JSON.stringify(retries[0]);
+    expect(serialized).not.toContain(secret);
+    expect(serialized).not.toContain("Bearer k9");
+  });
+
+  it("reports HTTP 429 status and rate-limit detail without echoing the body or key", async () => {
+    const retries: OpenAIRetryInfo[] = [];
+    const secret = "gw_key!9x";
+    let attempt = 0;
+    const { provider } = configuredProvider(
+      async () => {
+        attempt += 1;
+        return attempt === 1
+          ? completion(`rate limited for key ${secret}`, 429)
+          : completion('{"items":[{"id":"b1","text":"已翻译。"}]}');
+      },
+      { apiKey: secret },
+      undefined,
+      undefined,
+      (info) => retries.push(info),
+    );
+
+    await provider.translate(request([item("b1", "Translate this.")]));
+
+    expect(retries).toHaveLength(1);
+    expect(retries[0]?.status).toBe(429);
+    expect(retries[0]?.attempt).toBe(2);
+    expect(retries[0]?.detail).toBe("HTTP 429 rate limit");
+    const serialized = JSON.stringify(retries[0]);
+    expect(serialized).not.toContain(secret);
+    expect(serialized).not.toContain("rate limited for key");
+  });
+
+  it("reports a timeout retry detail", async () => {
+    vi.useFakeTimers();
+    try {
+      const retries: OpenAIRetryInfo[] = [];
+      let attempt = 0;
+      const { provider } = configuredProvider(
+        async (call) => {
+          attempt += 1;
+          if (attempt === 1) {
+            return new Promise<Response>((_resolve, reject) => {
+              call.init.signal?.addEventListener("abort", () =>
+                reject(new DOMException("Aborted", "AbortError")),
+              );
+            });
+          }
+          return completion('{"items":[{"id":"b1","text":"已翻译。"}]}');
+        },
+        { timeoutMs: 1_000 },
+        undefined,
+        undefined,
+        (info) => retries.push(info),
+      );
+
+      const pending = provider.translate(
+        request([item("b1", "Translate this.")]),
+      );
+      await vi.advanceTimersByTimeAsync(1_100);
+      await pending;
+
+      expect(retries).toHaveLength(1);
+      expect(retries[0]?.reasons).toEqual(["http"]);
+      expect(retries[0]?.attempt).toBe(2);
+      expect(retries[0]?.detail).toBe("timeout after 1s");
+      expect(retries[0]?.status).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("summarizes structural validation problems by safe counts", async () => {
+    const retries: OpenAIRetryInfo[] = [];
+    let attempt = 0;
+    const { provider } = configuredProvider(
+      async () => {
+        attempt += 1;
+        return completion(
+          attempt === 1
+            ? '{"items":[{"id":"b1","text":""},{"id":"ghost","text":"x"}]}'
+            : '{"items":[{"id":"b1","text":"已翻译。"}]}',
+        );
+      },
+      {},
+      undefined,
+      undefined,
+      (info) => retries.push(info),
+    );
+
+    await provider.translate(
+      request([item("b1", "Translate this paragraph now.")]),
+    );
+
+    expect(retries).toHaveLength(1);
+    expect(retries[0]?.reasons).toEqual(["validation"]);
+    expect(retries[0]?.attempt).toBe(2);
+    expect(retries[0]?.detail).toBe(
+      "unexpected 1 block(s); empty 1 block(s)",
+    );
+    expect(retries[0]?.detail).not.toContain("ghost");
+  });
+
+  it("reports protected and glossary retry details with counts only", async () => {
+    const retries: OpenAIRetryInfo[] = [];
+    let attempt = 0;
+    const source = "Use `Translate Current File` with the table below.";
+    const { provider } = configuredProvider(
+      async () => {
+        attempt += 1;
+        return completion(
+          JSON.stringify({
+            items: [
+              {
+                id: "b1",
+                text:
+                  attempt === 1
+                    ? "使用“翻译当前文件”功能处理下表。"
+                    : "使用 `Translate Current File` 功能处理下面的表格。",
+              },
+            ],
+          }),
+        );
+      },
+      {},
+      undefined,
+      undefined,
+      (info) => retries.push(info),
+    );
+
+    const results = await provider.translate({
+      ...request([item("b1", source)]),
+      glossary: [{ source: "table", target: "表格" }],
+    });
+
+    expect(results).toEqual([
+      { id: "b1", text: "使用 `Translate Current File` 功能处理下面的表格。" },
+    ]);
+    expect(retries).toHaveLength(1);
+    expect(retries[0]?.reasons).toEqual(["protected", "glossary"]);
+    expect(retries[0]?.detail).toBe(
+      "missing 1 protected token(s); missing 1 glossary target(s)",
+    );
+    const serialized = JSON.stringify(retries[0]);
+    expect(serialized).not.toContain("Translate Current File");
+    expect(serialized).not.toContain("翻译当前文件");
+  });
+
+  it("ignores retry callback exceptions while keeping the translation result", async () => {
+    let attempt = 0;
+    const { provider } = configuredProvider(
+      async () => {
+        attempt += 1;
+        return completion(
+          attempt === 1
+            ? '{"items":[]}'
+            : '{"items":[{"id":"b1","text":"已翻译。"}]}',
+        );
+      },
+      {},
+      undefined,
+      undefined,
+      () => {
+        throw new Error("diagnostics boom");
+      },
+    );
+
+    await expect(
+      provider.translate(request([item("b1", "Translate this.")])),
+    ).resolves.toEqual([{ id: "b1", text: "已翻译。" }]);
   });
 
   it("retries once when inline code is replaced by quoted prose", async () => {

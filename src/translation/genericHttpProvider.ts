@@ -106,10 +106,15 @@ const HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
 /** 内部错误类型：retryable 决定是否在单块请求层重试一次。message 已脱敏。 */
 class GenericHttpError extends Error {
-  /** @param message 可直接展示的本地化错误；@param retryable 是否可原样重试。 */
+  /**
+   * @param message 可直接展示的本地化错误；@param retryable 是否可原样重试。
+   * @param detail 具体但脱敏的诊断原因；@param status HTTP 状态码（如有）。
+   */
   constructor(
     message: string,
     readonly retryable = false,
+    readonly detail?: string,
+    readonly status?: number,
   ) {
     super(message);
     this.name = "GenericHttpProviderError";
@@ -416,6 +421,28 @@ function extractRemoteDetail(body: string, apiKey: string): string {
   return redactKey(body, apiKey);
 }
 
+/**
+ * 生成可写入日志的脱敏 HTTP 失败分类：只给状态码 + 固定分类，
+ * 不写入响应体或服务端原文，避免正文/密钥进入日志。纯函数。
+ */
+function describeHttpFailure(status: number): string {
+  const classification =
+    status === 401 || status === 403
+      ? "auth error"
+      : status === 404
+        ? "not found"
+        : status === 408
+          ? "request timeout"
+          : status === 409
+            ? "conflict"
+            : status === 429
+              ? "rate limit"
+              : status >= 500
+                ? "server error"
+                : "http error";
+  return `HTTP ${status} ${classification}`;
+}
+
 /** 构造带状态提示的 HTTP 错误，仅 408/409/429/5xx 可重试；detail 会遮盖密钥。纯函数。 */
 function createHttpError(
   status: number,
@@ -441,7 +468,12 @@ function createHttpError(
       detail,
     });
   }
-  return new GenericHttpError(message, RETRYABLE_STATUS.has(status));
+  return new GenericHttpError(
+    message,
+    RETRYABLE_STATUS.has(status),
+    describeHttpFailure(status),
+    status,
+  );
 }
 
 // ---- 响应读取与未翻译防护 ----
@@ -827,6 +859,8 @@ export class GenericHttpTranslationProvider implements TranslationProvider {
               batchSize: 1,
               itemIds: [item.id],
               delayMs: this.retryDelayMs,
+              ...(error.status !== undefined ? { status: error.status } : {}),
+              detail: error.detail ?? "HTTP request failed",
             });
           } catch {
             /* 诊断不应中断翻译 */
@@ -892,18 +926,22 @@ export class GenericHttpTranslationProvider implements TranslationProvider {
         throw new Error(tError("common.translationCancelled"));
       }
       if (timedOut) {
+        const seconds = Math.round(config.timeoutMs / 1000);
         throw new GenericHttpError(
-          tError("translation.httpTimeout", { seconds: Math.round(config.timeoutMs / 1000) }),
+          tError("translation.httpTimeout", { seconds }),
           true,
+          `timeout after ${seconds}s`,
         );
       }
       if (error instanceof GenericHttpError) {
         throw error;
       }
       const message = error instanceof Error ? error.message : String(error);
+      const safeMessage = redactKey(message, config.apiKey);
       throw new GenericHttpError(
-        tError("translation.httpConnectionFailed", { message: redactKey(message, config.apiKey) }),
+        tError("translation.httpConnectionFailed", { message: safeMessage }),
         true,
+        `network error: ${safeMessage.replace(/\s+/g, " ").trim().slice(0, 160)}`,
       );
     } finally {
       clearTimeout(timeout);

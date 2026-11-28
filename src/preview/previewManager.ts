@@ -100,6 +100,10 @@ import type {
   OperationScheduler,
 } from "../status/operationScheduler";
 import { tError } from "../i18n/errors";
+import {
+  PREVIEW_ACTIVE_CONTEXT_KEY,
+  PreviewCommandContext,
+} from "../commands/previewContext";
 
 // ---- 模块级辅助 ----
 
@@ -215,6 +219,10 @@ export class PreviewManager implements vscode.Disposable {
   /** 源文件 URI 字符串 -> 面板会话；面板关闭时移除。 */
   private readonly panels = new Map<string, PreviewPanelSession>();
   private layout: PreviewLayout;
+  /** 命令目标上下文：由所有预览面板的 active 状态推导，供 F1/命令面板解析源文件。 */
+  private readonly commandContext = new PreviewCommandContext();
+  /** 活动编辑器监听；文本编辑器拿到焦点时同步清除预览上下文。 */
+  private readonly activeEditorListener: vscode.Disposable;
 
   /**
    * @param context 扩展上下文，提供 globalState 与 extensionUri。
@@ -236,11 +244,50 @@ export class PreviewManager implements vscode.Disposable {
     this.layout = normalizePreviewLayout(
       context.globalState.get(PREVIEW_LAYOUT_STATE_KEY),
     );
+    this.activeEditorListener = vscode.window.onDidChangeActiveTextEditor(
+      (editor) => {
+        this.commandContext.trackActiveEditor(
+          editor?.document.uri.toString(),
+        );
+        this.syncCommandContext();
+      },
+    );
+    this.syncCommandContext();
   }
 
   /** 当前全局预览布局。 */
   get previewLayout(): PreviewLayout {
     return this.layout;
+  }
+
+  /** 当前 active（聚焦）的预览源文件；没有预览上下文时 undefined。 */
+  get activePreviewUri(): vscode.Uri | undefined {
+    const key = this.commandContext.activePreviewUri;
+    return key === undefined ? undefined : this.uriFor(key);
+  }
+
+  /**
+   * 解析命令目标：当前 active 预览优先，其次调用点捕获的活动编辑器。
+   *
+   * @param editorUri 命令入口捕获的编辑器 URI（可省略）。
+   */
+  resolveTargetUri(editorUri?: vscode.Uri): vscode.Uri | undefined {
+    const key = this.commandContext.resolveTargetUri(editorUri?.toString());
+    return key === undefined ? undefined : this.uriFor(key);
+  }
+
+  /** 把面板注册键还原成源文件 URI；面板已销毁时回退解析字符串。 */
+  private uriFor(key: string): vscode.Uri {
+    return this.panels.get(key)?.source ?? vscode.Uri.parse(key);
+  }
+
+  /** 推送预览上下文键，命令面板 when 条件据此显示预览命令。 */
+  private syncCommandContext(): void {
+    void vscode.commands.executeCommand(
+      "setContext",
+      PREVIEW_ACTIVE_CONTEXT_KEY,
+      this.commandContext.isPreviewActive,
+    );
   }
 
   /**
@@ -364,8 +411,23 @@ export class PreviewManager implements vscode.Disposable {
       this.scheduler,
     );
     this.panels.set(key, session);
+    this.commandContext.trackPreviewOpened(key);
+    // createWebviewPanel 已经可能激活面板；首次事件发生在监听器注册前，必须采样。
+    this.commandContext.trackPreviewFocus(key, panel.active);
+    this.syncCommandContext();
+    panel.onDidChangeViewState((event) => {
+      // active 表示“面板是所在编辑器组的活动编辑器”，F1/浮层不会改变它；
+      // 切到文本编辑器、无关 Webview 或任务面板时这里会收到 false 并清空上下文。
+      this.commandContext.trackPreviewFocus(
+        key,
+        event.webviewPanel.active,
+      );
+      this.syncCommandContext();
+    });
     panel.onDidDispose(() => {
       this.panels.delete(key);
+      this.commandContext.trackPreviewDisposed(key);
+      this.syncCommandContext();
       session.dispose();
     });
     return session;
@@ -436,6 +498,13 @@ export class PreviewManager implements vscode.Disposable {
       session.panel.dispose();
     }
     this.panels.clear();
+    this.commandContext.clear();
+    this.activeEditorListener.dispose();
+    void vscode.commands.executeCommand(
+      "setContext",
+      PREVIEW_ACTIVE_CONTEXT_KEY,
+      false,
+    );
   }
 }
 
@@ -617,6 +686,11 @@ class PreviewPanelSession implements vscode.Disposable {
     this.syncTaskActivity();
     // 首次渲染不阻塞构造函数；后续动作通过 await ready 等待这次渲染结束。
     this.ready = this.update();
+  }
+
+  /** 面板绑定的源文件 URI；命令上下文用它解析目标。 */
+  get source(): vscode.Uri {
+    return this.sourceUri;
   }
 
   /** 请求在渲染完成后定位到块；重复请求以最后一次为准。 */
@@ -2016,7 +2090,7 @@ class PreviewPanelSession implements vscode.Disposable {
             stableTranslation: this.stableTranslation,
             summaryContext: this.summaryContext,
           },
-          () => recordRetry(),
+          (info) => recordRetry(info),
         );
         if (this.disposed) {
           return { status: "success" };
@@ -2711,7 +2785,7 @@ class PreviewPanelSession implements vscode.Disposable {
           this.sourceUri,
           blockIndex,
           signal,
-          () => recordRetry(),
+          (info) => recordRetry(info),
         );
         const text =
           result.added > 0
@@ -2759,7 +2833,7 @@ class PreviewPanelSession implements vscode.Disposable {
                 total,
               });
             },
-            onRetry: () => recordRetry(),
+            onRetry: (info) => recordRetry(info),
           },
         );
         const text =
@@ -3154,7 +3228,7 @@ class PreviewPanelSession implements vscode.Disposable {
             cacheDst: view?.cacheDst,
             human: view?.human,
           },
-          () => recordRetry(),
+          (info) => recordRetry(info),
         );
         if (this.disposed) {
           return { status: "success" };
@@ -3314,7 +3388,7 @@ class PreviewPanelSession implements vscode.Disposable {
               stableTranslation: this.stableTranslation,
               summaryContext: this.summaryContext,
             },
-            () => recordRetry(),
+            (info) => recordRetry(info),
             (cacheText) => this.requestProgress(cacheText),
           );
         } catch (error) {
@@ -3408,7 +3482,7 @@ class PreviewPanelSession implements vscode.Disposable {
                 total: chunkTotal,
               });
             },
-            onRetry: () => recordRetry(),
+            onRetry: (info) => recordRetry(info),
           },
         );
         const text =
@@ -3486,7 +3560,7 @@ class PreviewPanelSession implements vscode.Disposable {
                   cacheDst: selection.cacheDst ?? view.cacheDst,
                   human: selection.human ?? view.human,
                 },
-                () => recordRetry(),
+                (info) => recordRetry(info),
               );
               if (this.disposed) {
                 return { status: "success" };
@@ -3878,7 +3952,7 @@ class PreviewPanelSession implements vscode.Disposable {
                     stableTranslation: this.stableTranslation,
                     summaryContext: this.summaryContext,
                   },
-                  () => recordRetry(),
+                  (info) => recordRetry(info),
                   (cacheText) => this.requestProgress(cacheText),
                 )
               : await this.syncService.sync(
@@ -3893,7 +3967,7 @@ class PreviewPanelSession implements vscode.Disposable {
                     stableTranslation: this.stableTranslation,
                     summaryContext: this.summaryContext,
                   },
-                  () => recordRetry(),
+                  (info) => recordRetry(info),
                   (cacheText) => this.requestProgress(cacheText),
                 );
           const { result } = outcome;
@@ -4099,7 +4173,7 @@ class PreviewPanelSession implements vscode.Disposable {
               summaryContext: this.summaryContext,
             },
             guard,
-            () => recordRetry(),
+            (info) => recordRetry(info),
           );
         } catch (error) {
           if (signal.aborted || error instanceof CancelledError) {

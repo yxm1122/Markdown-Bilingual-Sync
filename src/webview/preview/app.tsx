@@ -168,6 +168,18 @@ interface MenuState {
   x: number;
   y: number;
   items: MenuEntry[];
+  /** 打开菜单的触发器；用于同按钮 toggle 与外部点击判定。 */
+  trigger: HTMLElement | null;
+  /** 触发器的稳定标识；用于给对应触发器回填 aria-expanded。 */
+  triggerId: string;
+}
+
+/** 工具栏“更多操作”按钮的稳定标识。 */
+const TOOLBAR_MENU_TRIGGER = "toolbar";
+
+/** 块级菜单触发器的稳定标识；分栏布局下两侧各自独立。 */
+function blockMenuTriggerId(blockKey: string, side?: Side): string {
+  return side ? `block:${side}:${blockKey}` : `block:${blockKey}`;
 }
 
 interface ExportDialogState {
@@ -246,15 +258,25 @@ function IconButton(props: {
   title: string;
   active?: boolean;
   disabled?: boolean;
+  className?: string;
+  /** 作为菜单触发器时补 aria-haspopup / aria-expanded。 */
+  menuTrigger?: boolean;
+  menuOpen?: boolean;
   onClick?: (event: MouseEvent) => void;
 }) {
   return (
     <button
       type="button"
-      class={`pv-icon-button${props.active ? " is-active" : ""}`}
+      class={`pv-icon-button${props.active ? " is-active" : ""}${
+        props.className ? ` ${props.className}` : ""
+      }`}
       title={props.title}
       aria-label={props.title}
       aria-pressed={props.active === undefined ? undefined : props.active}
+      aria-haspopup={props.menuTrigger ? "menu" : undefined}
+      aria-expanded={
+        props.menuTrigger ? (props.menuOpen ? "true" : "false") : undefined
+      }
       disabled={props.disabled}
       onClick={props.onClick}
     >
@@ -371,10 +393,22 @@ function Menu(props: {
   }, [props.state]);
 
   useEffect(() => {
+    const trigger = props.state.trigger;
     const onPointerDown = (event: MouseEvent) => {
-      if (!(event.target instanceof Node) || !ref.current?.contains(event.target)) {
+      const target = event.target;
+      if (!(target instanceof Node)) {
         props.onClose();
+        return;
       }
+      if (ref.current?.contains(target)) {
+        return;
+      }
+      // 触发器自身的按下交给 click 的 toggle 判断；若这里先关闭，随后的 click 会
+      // 重新打开菜单，表现为“再点一次关不掉”。
+      if (trigger && (target === trigger || trigger.contains(target))) {
+        return;
+      }
+      props.onClose();
     };
     const onScroll = (event: Event) => {
       // 菜单自身内容滚动时保持打开；页面或分栏滚动时立即关闭，避免菜单悬空。
@@ -387,6 +421,8 @@ function Menu(props: {
       if (event.key === "Escape") {
         event.preventDefault();
         props.onClose();
+        // 键盘关闭后把焦点交还触发器，避免焦点落到已卸载的菜单项上。
+        trigger?.focus();
         return;
       }
       if (
@@ -425,7 +461,7 @@ function Menu(props: {
       document.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("scroll", onScroll, true);
     };
-  }, [props.onClose]);
+  }, [props.onClose, props.state.trigger]);
 
   return (
     <div
@@ -1453,6 +1489,8 @@ function AnnotationPopover(props: {
 
 // ---- 工具栏 / 上下文栏 ----
 
+
+
 /** 判断事件目标是否是可输入控件；用于感知“用户正在编辑”。 */
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) {
@@ -1479,11 +1517,14 @@ function Toolbar(props: {
   onExport: () => void;
   onRefresh: () => void;
   toolbarMenu: (event: MouseEvent) => void;
+  /** 工具栏“更多操作”菜单是否由这个按钮打开。 */
+  menuOpen: boolean;
   onToggleSelection: () => void;
   onOpenTasks: () => void;
 }) {
   const { model, text, busy, locked, taskActivity } = props;
   const taskCount = taskActivity.running + taskActivity.queued;
+  const directionLabel = `${text.preview.panes.source} ${model.sourceLanguage} → ${text.preview.panes.target} ${model.targetLanguage}`;
   return (
     <header class="pv-toolbar">
       <div class="pv-file">
@@ -1491,7 +1532,32 @@ function Toolbar(props: {
         <div class="pv-file-text">
           <h1 class="pv-file-title">{model.fileLabel}</h1>
           <p class="pv-file-meta">
-            {model.sourceLanguage} → {model.targetLanguage} · {model.providerLabel}
+            <span
+              class="pv-langbar"
+              role="group"
+              aria-label={directionLabel}
+              title={directionLabel}
+            >
+              <span class="pv-lang-side is-source">
+                <code class="pv-lang-code">{model.sourceLanguage}</code>
+              </span>
+              <span class="pv-lang-arrow" aria-hidden="true">
+                →
+              </span>
+              <span class="pv-lang-side is-target">
+                <code class="pv-lang-code">{model.targetLanguage}</code>
+              </span>
+            </span>
+            {model.providerLabel ? (
+              <Fragment>
+                <span class="pv-meta-sep" aria-hidden="true">
+                  ·
+                </span>
+                <span class="pv-provider" title={model.providerLabel}>
+                  {model.providerLabel}
+                </span>
+              </Fragment>
+            ) : null}
           </p>
         </div>
       </div>
@@ -1565,6 +1631,9 @@ function Toolbar(props: {
         <IconButton
           icon="ellipsis"
           title={text.preview.toolbar.moreActions}
+          className="pv-menu-trigger"
+          menuTrigger
+          menuOpen={props.menuOpen}
           onClick={props.toolbarMenu}
         />
       </div>
@@ -3361,6 +3430,7 @@ function BlockHead(props: {
   text: UiCatalog;
   actions?: boolean;
   onMenu?: (event: MouseEvent) => void;
+  menuOpen?: boolean;
   onRetranslate?: () => void;
   onAnnotations?: () => void;
   showLine?: boolean;
@@ -3402,9 +3472,11 @@ function BlockHead(props: {
           )}
           <button
             type="button"
-            class="pv-action"
+            class="pv-action pv-menu-trigger"
             title={text.preview.actions.showBlockActions}
             aria-label={text.preview.actions.showBlockActions}
+            aria-haspopup="menu"
+            aria-expanded={props.menuOpen ? "true" : "false"}
             onClick={props.onMenu}
           >
             <Icon name="ellipsis" />
@@ -3426,6 +3498,7 @@ function PairedBlock(props: {
   insert: InsertState | null;
   selectionMode: boolean;
   selected: boolean;
+  menuTriggerId: string | null;
   onMenu: (event: MouseEvent, block: PreviewBlockView, side?: Side) => void;
   onRetranslate: (block: PreviewBlockView) => void;
   onAnnotations: (block: PreviewBlockView) => void;
@@ -3454,6 +3527,7 @@ function PairedBlock(props: {
           actions
           showLine
           selectionMode={props.selectionMode}
+          menuOpen={props.menuTriggerId === blockMenuTriggerId(block.key)}
           onMenu={(event) => props.onMenu(event, block)}
           onRetranslate={() => props.onRetranslate(block)}
           onAnnotations={() => props.onAnnotations(block)}
@@ -3503,6 +3577,7 @@ function SplitCell(props: {
   editing: EditingState | null;
   selectionMode: boolean;
   selected: boolean;
+  menuOpen?: boolean;
   onMenu: (event: MouseEvent, block: PreviewBlockView, side: Side) => void;
   onStartEdit: (block: PreviewBlockView, side: Side) => void;
   onRetranslate: (block: PreviewBlockView) => void;
@@ -3544,9 +3619,11 @@ function SplitCell(props: {
             <span class="pv-cell-actions">
               <button
                 type="button"
-                class="pv-action"
+                class="pv-action pv-menu-trigger"
                 title={text.preview.actions.showBlockActions}
                 aria-label={text.preview.actions.showBlockActions}
+                aria-haspopup="menu"
+                aria-expanded={props.menuOpen ? "true" : "false"}
                 onClick={(event) => props.onMenu(event, block, side)}
               >
                 <Icon name="ellipsis" />
@@ -3590,6 +3667,7 @@ function SplitView(props: {
   busy: boolean;
   editing: EditingState | null;
   insert: InsertState | null;
+  menuTriggerId: string | null;
   onMenu: (event: MouseEvent, block: PreviewBlockView, side: Side) => void;
   onRetranslate: (block: PreviewBlockView) => void;
   onAnnotations: (block: PreviewBlockView) => void;
@@ -3852,6 +3930,10 @@ function SplitView(props: {
                 editing={props.editing}
                 selectionMode={props.selectionMode}
                 selected={props.selectedKeys.has(block.key)}
+                menuOpen={
+                  props.menuTriggerId ===
+                  blockMenuTriggerId(block.key, "source")
+                }
                 onMenu={props.onMenu}
                 onStartEdit={props.onStartEdit}
                 onRetranslate={props.onRetranslate}
@@ -3905,6 +3987,10 @@ function SplitView(props: {
                 editing={props.editing}
                 selectionMode={props.selectionMode}
                 selected={props.selectedKeys.has(block.key)}
+                menuOpen={
+                  props.menuTriggerId ===
+                  blockMenuTriggerId(block.key, "target")
+                }
                 onMenu={props.onMenu}
                 onStartEdit={props.onStartEdit}
                 onRetranslate={props.onRetranslate}
@@ -4244,12 +4330,24 @@ export function App(props: { boot: BootData; text: UiCatalog }) {
     }
   }, [showToast, text.preview.modal.staticPreview]);
 
-  const openMenu = useCallback((event: MouseEvent, items: MenuEntry[]) => {
-    event.preventDefault();
-    event.stopPropagation();
-    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
-    setMenu({ x: rect.right, y: rect.bottom + 2, items });
-  }, []);
+  const openMenu = useCallback(
+    (event: MouseEvent, items: MenuEntry[], triggerId: string) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const trigger =
+        event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
+      const rect = trigger?.getBoundingClientRect();
+      const x = rect ? rect.right : 0;
+      const y = rect ? rect.bottom + 2 : 0;
+      setMenu((current) =>
+        // 同一触发器再次点击即关闭；不同触发器直接切换。
+        current && current.triggerId === triggerId
+          ? null
+          : { x, y, items, trigger, triggerId },
+      );
+    },
+    [],
+  );
 
   // 宿主消息
   useEffect(() => {
@@ -5273,7 +5371,7 @@ export function App(props: { boot: BootData; text: UiCatalog }) {
         onSelect: () => sendMessage({ type: "discardSourceEdits" }),
       },
     ];
-    openMenu(event, items);
+    openMenu(event, items, TOOLBAR_MENU_TRIGGER);
   };
 
   const handleMode = (next: Mode) => {
@@ -5352,7 +5450,7 @@ export function App(props: { boot: BootData; text: UiCatalog }) {
     if (busy || selectionMode) {
       return;
     }
-    openMenu(event, blockMenuItems(block, side));
+    openMenu(event, blockMenuItems(block, side), blockMenuTriggerId(block.key, side));
   };
 
   const activeAnnotationBlock = annotationTarget
@@ -5382,6 +5480,7 @@ export function App(props: { boot: BootData; text: UiCatalog }) {
         onExport={() => sendMessage({ type: "export" })}
         onRefresh={() => sendMessage({ type: "refresh" })}
         toolbarMenu={toolbarMenu}
+        menuOpen={menu?.triggerId === TOOLBAR_MENU_TRIGGER}
         onToggleSelection={toggleSelectionMode}
         onOpenTasks={() => sendMessage({ type: "openTaskPanel" })}
       />
@@ -5500,6 +5599,7 @@ export function App(props: { boot: BootData; text: UiCatalog }) {
             insert={insert}
             selectionMode={selectionMode}
             selectedKeys={selectedKeys}
+            menuTriggerId={menu?.triggerId ?? null}
             onMenu={openBlockMenu}
             onRetranslate={retranslateBlock}
             onAnnotations={openAnnotationsForBlock}
@@ -5534,6 +5634,7 @@ export function App(props: { boot: BootData; text: UiCatalog }) {
                 insert={insert}
                 selectionMode={selectionMode}
                 selected={selectedKeys.has(block.key)}
+                menuTriggerId={menu?.triggerId ?? null}
                 onMenu={(event, target, side) => openBlockMenu(event, target, side)}
                 onRetranslate={retranslateBlock}
                 onAnnotations={openAnnotationsForBlock}

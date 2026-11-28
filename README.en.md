@@ -20,8 +20,8 @@ Translate Markdown block by block, read it in a true bilingual split preview, re
 **Three steps**
 
 1. Install from the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=yxm1122.markdown-bilingual-sync), or run `code --install-extension yxm1122.markdown-bilingual-sync`.
-2. Run **Markdown Bilingual Sync: Set AI Translation API Key** first; pick a provider preset or fill in an OpenAI-compatible endpoint.
-3. Open a `.md` file and run **Translate Current File**. Edit, review, and export from the preview.
+2. Open the Command Palette with `Ctrl+Shift+P` (`Cmd+Shift+P` on macOS), run **Markdown Bilingual Sync: Translation Settings and Maintenance…**, and set your API key and provider preset.
+3. Open a `.md` file, right-click and choose **Open Bilingual Preview**, then click **Sync Translation**. Edit, review, and export from the preview.
 
 > Requires VS Code 1.95 or later. API keys live only in VS Code SecretStorage; saving the source never calls the translation API. Full provider and batch configuration is under [Quick Start](#quick-start); release history is in the [CHANGELOG](CHANGELOG.md).
 
@@ -85,6 +85,8 @@ Click or drag across blocks to select them (Shift-click for a range), then retra
 
 ### Preview and editing
 
+- **Visible translation direction.** Prominent language-tag badges show only the language codes and direction arrow (for example, `en → zh-CN`); the toolbar stays on one row until its contents no longer fit. Clicking the same ellipsis button closes its menu; outside clicks and Escape also close it.
+
 - **Bilingual preview.** Side-by-side, stacked, and a true split layout. The split layout gives the source and the translation independent scrolling panes with block-level scroll sync. Renders GFM, syntax highlighting, KaTeX, footnotes, and GitHub Alerts.
 - **Source-aware refresh and task activity.** Open previews follow typing, saves, and external file changes with a 300 ms debounce and content-hash dedupe; automatic refresh pauses while you edit inside the preview, stage source changes, or confirm an export, then flushes once. The toolbar task chip breathes with a white glow while tasks for the file run and disappears when they finish; task completion and saved or external source changes invalidate stale export confirmations.
 - **In-preview editing.** Click source or translation content to edit the underlying Markdown in place. A saved translation is locked immediately; source edits can be staged, reviewed as a diff, and then written back.
@@ -134,17 +136,20 @@ The build output is `artifacts/vsix/markdown-bilingual-sync.vsix`, which you can
 ## Quick Start
 
 1. Open a `.md` file that has been saved to disk.
-2. Check the language pair in Settings; the default is `en` → `zh-CN`.
-3. Run **Markdown Bilingual Sync: Set AI Translation API Key** and paste your key.
-4. Choose a translation service in Settings, or run **Markdown Bilingual Sync: Apply Translation Provider Preset…**:
+2. Check the translation direction; the default is `en` → `zh-CN`. Click **Translation Tasks** in the status bar, or run **Open Translation Tasks Panel** from the Command Palette. Use the globe icon **Change Languages** in the panel title bar to quickly choose the source language, target language, or swap direction. Add choices in the `markdownBilingualSync.supportedLanguages` setting.
+3. Open the Command Palette with `Ctrl+Shift+P` (`Cmd+Shift+P` on macOS), run **Markdown Bilingual Sync: Translation Settings and Maintenance…**, choose **Set AI Translation API Key**, and paste your key.
+4. Choose a translation service in Settings, or select **Apply Translation Provider Preset…** in **Translation Settings and Maintenance…**:
    - Set `markdownBilingualSync.provider` to `openai`.
    - Set `markdownBilingualSync.apiBaseUrl`, for example `https://api.openai.com/v1`.
    - Set `markdownBilingualSync.apiModel`, for example `gpt-4o-mini`.
    - Or set the provider to `http` and configure `httpEndpoint`, `httpHeaders`, `httpBody`, and `httpResponsePath`.
-5. Run **Markdown Bilingual Sync: Test AI Translation Connection** to verify that the endpoint, model or template, and key work.
-6. Run **Markdown Bilingual Sync: Translate Current File**. The preview opens when the task starts and updates block by block while the translation runs; the editor window is not split automatically.
-7. Later, after you edit and save the source, run **Sync Translation** to translate only missing or stale blocks.
-8. For an existing translation, click **Import translation** in the preview toolbar, or run **Import Existing Translation…** from the Command Palette, to import it as locked translations.
+5. Select **Test AI Translation Connection** in **Translation Settings and Maintenance…** to verify the endpoint, model or template, and key.
+6. Right-click and choose **Open Bilingual Preview**, check the prominent source-language → target-language indicator, then click **Sync Translation**. Translations appear batch by batch; the editor window is not split automatically.
+7. Later, after you edit and save the source, use **Sync Translation** in the preview to translate only missing or stale blocks.
+8. For an existing translation, choose **Import translation** from the preview ellipsis menu, or run **Import Existing Translation…** from the Command Palette while the preview is active, to import it as locked translations.
+9. **Clear translation caches:** open the Command Palette and choose **Translation Settings and Maintenance… → Clear the current file translation cache…**. Choose **Clear all translation caches…** to reset every cached translation. Clearing is irreversible, so export any translations you want to keep first; source files and previously exported translations are not deleted.
+
+> **Useful shortcuts:** **Change Languages** in the task panel title bar quickly changes the translation direction; **Translation Settings and Maintenance…** in the Command Palette groups provider configuration, connection testing, and cache clearing.
 
 ## Workflow & Semantics
 
@@ -279,14 +284,14 @@ Block statuses after alignment: `untranslated`, `copy-pending`, `translated`, `s
   - **Active tasks**: file, phase, block progress, failure count, elapsed time, and errors; inline actions open the source file, open the preview, or cancel.
   - **Recently completed**: recently finished tasks with elapsed/failure details, plus a command to clear history.
   - **Runtime status**: translation service, model or template, batch budget, and block limit.
-- The view title provides cancel all, clear history, open output, and **Change Languages**. Language switching uses a native QuickPick for source, target, or swap; options come from `markdownBilingualSync.supportedLanguages` and writes keep the existing setting scope. Changes affect only later translations and exports.
+- The view title provides cancel all, clear history, **View Extension Logs**, and **Change Languages**. Language switching uses a native QuickPick for source, target, or swap; options come from `markdownBilingualSync.supportedLanguages` and writes keep the existing setting scope. Changes affect only later translations and exports.
 - Batch translation and command- or preview-triggered full-file syncs no longer show VS Code progress or completion notifications; progress and results go to the view. Cancel confirmations, import/export confirmations, and API prompts are still shown.
 - Task rows aggregate file-level batch and sync operations. Single-block retranslation or back-translation in the preview keeps its brief inline feedback and does not create its own row.
 - The status bar button does not open the task view automatically; it toggles the view when clicked.
 
 ### Provider Presets
 
-- Run **Apply Translation Provider Preset…** to switch in one step between OpenAI, DeepSeek, SiliconFlow, Ollama, LM Studio, custom HTTP, and Mock.
+- Choose **Translation Settings and Maintenance… → Apply Translation Provider Preset…** to switch in one step between OpenAI, DeepSeek, SiliconFlow, Ollama, LM Studio, custom HTTP, and Mock.
 - Presets write only endpoint settings such as `provider`, `apiBaseUrl`, and `apiModel`, never the API key.
 - Presets for local services use HTTP addresses on `127.0.0.1`; all other addresses must use HTTPS.
 - Presets overwrite the current endpoint and model settings. The API key still has to be saved separately with **Set AI Translation API Key**.
@@ -302,29 +307,20 @@ Block statuses after alignment: `untranslated`, `copy-pending`, `translated`, `s
 
 > Command titles follow VS Code's display language. The table lists the English titles, which are shown when VS Code itself is in English; other display languages show localized titles.
 
+The text-editor context menu contains only **Open Bilingual Preview** for Markdown / Skill documents; the editor-title preview button is unchanged. The ordinary Command Palette has a small set of entry points:
+
 | Command | Description |
 | --- | --- |
-| Translate Current File | Translates missing blocks for the first time and opens the preview |
-| Open Bilingual Preview | Opens or shows the preview in a new tab in the current editor group |
-| Sync Translation | Translates only missing and stale blocks |
-| Retranslate Stale Translations | Retranslates all stale machine translations |
-| Retranslate All Machine Translations | Forces retranslation of all `auto` blocks; locked translations are kept |
-| Export Translations… | Writes a language-suffixed file after a side-by-side diff confirmation |
-| Edit Translation Cache | Opens the global translation cache for the current file |
-| Refresh Bilingual Preview | Refreshes the preview manually |
-| Open Translation Tasks Panel | Shows or hides the Translation Tasks TreeView to check progress or cancel tasks |
-| Open Translation Cache Folder | Opens the global cache folder |
-| Clear Current Translation Cache | Deletes the cache for the current file (cannot be undone) |
-| Clear All Translation Caches | Recursively deletes every cache in extension storage (cannot be undone) |
-| Import Existing Translation… | Imports an existing translation Markdown file block by block and locks it |
-| Batch Translate Folder… | Recursively translates Markdown files in a folder, skipping exports for the target language |
-| Batch Export Folder… | Queues exports for Markdown files in a folder that already have a cache |
-| Edit Global Glossary | Opens the user-level `glossary.json` |
-| Edit Glossary (Global or Workspace) | Choose the global list or the workspace-root `.mbs-glossary.json` |
-| Set AI Translation API Key | Writes the key to SecretStorage |
-| Apply Translation Provider Preset… | Switches to OpenAI/DeepSeek/SiliconFlow/Ollama/LM Studio/HTTP/Mock |
-| Test AI Translation Connection | Sends a short test request and reports the model or template, latency, and a sample translation |
-| Clear AI Translation API Key | Deletes the key from SecretStorage |
+| Open Bilingual Preview | Opens or shows the preview for a supported document |
+| Open Translation Tasks Panel | Shows progress, queued work, and cancellation actions |
+| View Extension Logs | Opens Output → Markdown Bilingual Sync |
+| Translation Settings and Maintenance… | Provider presets, API keys, connection testing, and cache maintenance |
+| Manage Glossaries… | Chooses a global or workspace glossary |
+| Batch Operations… | Folder translation and folder export |
+
+While a bilingual preview is active, the palette also exposes document actions: **Sync Translation, Retranslate Stale Translations, Retranslate All Machine Translations, Import Existing Translation, Export Translations, Refresh Bilingual Preview, Open Source File, Edit Translation Cache, Open Translation Cache Folder, and Clear Current Translation Cache**. They target the source bound to the active preview, including after switching between previews, rather than depending on a text editor remaining open.
+
+Native QuickPicks group settings, batch operations, and maintenance. Destructive actions such as clearing caches keep their existing confirmation. Old command IDs remain available to custom keybindings and internal buttons without cluttering the ordinary palette.
 
 ### Glossaries and consistency check
 

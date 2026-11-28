@@ -2,6 +2,7 @@ node_modules/
 dist/
 media/katex/
 artifacts/
+dsh-image-gen/
 tmp/
 *.vsix
 *.tsbuildinfo

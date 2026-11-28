@@ -1,5 +1,6 @@
 .vscode/**
 .github/**
+.mnemon/**
 src/**
 scripts/**
 samples/**
@@ -17,5 +18,6 @@ vitest.config.ts
 .gitignore
 tmp/**
 artifacts/**
+dsh-image-gen/**
 test/**
 **/*.test.ts

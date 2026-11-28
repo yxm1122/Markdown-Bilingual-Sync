@@ -79,7 +79,7 @@ describe("package manifest localization", () => {
     const regularCommands = manifest.contributes.commands.filter(
       (command) => !command.command.startsWith("markdownBilingualSync.task."),
     );
-    expect(regularCommands).toHaveLength(21);
+    expect(regularCommands).toHaveLength(25);
     expect(taskCommands).toHaveLength(7);
     for (const command of regularCommands) {
       expect(command.title).toMatch(/^%command\.[\w]+\.title%$/);
@@ -139,6 +139,13 @@ describe("package manifest localization", () => {
     expect(nlsEn["command.translateFile.title"]).toBe(
       "Translate Current File",
     );
+  });
+
+  it("excludes local agent state from the installable package", () => {
+    const exclusions = readFileSync(path.join(root, ".vscodeignore"), "utf8")
+      .split("\n")
+      .map((line) => line.trim());
+    expect(exclusions).toContain(".mnemon/**");
   });
 
   it("ships both l10n bundles", () => {

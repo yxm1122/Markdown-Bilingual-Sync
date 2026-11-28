@@ -37,7 +37,11 @@ npm run watch     # 增量构建，适合 F5 调试
 1. 在 VS Code 打开本仓库。
 2. 运行 “Run Extension”（F5）。它会以 `samples/` 为工作区启动 Extension Development Host。
 3. 在 Extension Development Host 中打开 `samples/demo.md`，通过命令面板或标题栏打开双语预览。
-4. 主进程日志在 “输出 → Markdown Bilingual Sync” 通道；Webview 侧错误在 “帮助 → 切换开发人员工具” 中查看。
+4. 主进程日志在 “输出 → Markdown Bilingual Sync” 通道，也可执行“查看插件日志”；Webview 侧错误在 “帮助 → 切换开发人员工具” 中查看。
+
+任务日志记录排队、开始、结束状态、耗时和累计重试次数；每次自动重试记录任务/文件、尝试序号、原因、HTTP 状态码（如有）与等待时间。首次请求不算重试；区分网络/超时/限流与响应结构、译文校验、受保护片段和术语缺失等原因。错误摘要必须脱敏，不记录完整请求/响应体、文档正文、鉴权头或密钥；诊断写入失败不得改变翻译结果，日志增强也不改变现有重试策略。
+
+图标的可编辑源文件为 `media/icon.svg`，Marketplace 使用 `media/icon.png`（512×512）。修改源图后运行 `npx tsx scripts/render-icon.ts`，使用本机 Edge/Chromium 导出 PNG；可用 `EDGE_PATH` 指定浏览器，不需要图片处理依赖。生成参考图保存在 `dsh-image-gen/`，不进入 Git 或 VSIX。
 
 常用辅助：
 

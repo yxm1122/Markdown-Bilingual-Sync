@@ -135,29 +135,35 @@ textarea:focus-visible {
 }
 
 .pv-toolbar {
-  flex: 0 0 35px;
+  flex: 0 0 auto;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
-  padding: 0 12px 0 16px;
+  gap: 4px 10px;
+  min-height: 50px;
+  padding: 5px 12px 5px 16px;
   border-bottom: 1px solid var(--vscode-panel-border);
   background: var(--vscode-editor-background);
 }
 
 .pv-file {
   display: flex;
+  flex: 1 1 180px;
   align-items: center;
   gap: 8px;
   min-width: 0;
+  overflow: hidden;
 }
 
 .pv-file > .codicon {
+  flex: 0 0 auto;
   color: var(--vscode-charts-blue);
   font-size: 16px;
 }
 
 .pv-file-text {
   min-width: 0;
+  overflow: hidden;
 }
 
 .pv-file-title {
@@ -166,25 +172,105 @@ textarea:focus-visible {
   color: var(--vscode-foreground);
   font-size: 13px;
   font-weight: 600;
-  line-height: 1.2;
+  line-height: 1.25;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+/* 语言方向只显示紧凑的 BCP-47 标签；原文/译文角色由无障碍名称提供。 */
 .pv-file-meta {
-  margin: 1px 0 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 3px 0 0;
+  min-width: 0;
   overflow: hidden;
   color: var(--vscode-descriptionForeground);
   font-size: 11px;
-  line-height: 1.2;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+
+.pv-langbar {
+  display: inline-flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.pv-lang-side {
+  display: inline-flex;
+  flex: 0 1 auto;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+  padding: 2px 8px;
+  border: 1px solid var(--vscode-panel-border);
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--vscode-foreground) 7%, transparent);
+}
+
+.pv-lang-side.is-target {
+  border-color: color-mix(
+    in srgb,
+    var(--vscode-textLink-foreground) 40%,
+    var(--vscode-panel-border)
+  );
+  background: color-mix(
+    in srgb,
+    var(--vscode-textLink-foreground) 9%,
+    transparent
+  );
+}
+
+
+.pv-lang-code {
+  flex: 0 0 auto;
+  color: var(--vscode-foreground);
+  font-family: var(--vscode-editor-font-family, ui-monospace, monospace);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+}
+
+.pv-lang-arrow {
+  flex: 0 0 auto;
+  color: var(--vscode-textLink-foreground);
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.pv-meta-sep {
+  flex: 0 0 auto;
+  color: var(--vscode-descriptionForeground);
+  font-size: 11px;
+  opacity: 0.6;
+}
+
+.pv-provider {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--vscode-descriptionForeground);
+  font-size: 10px;
   text-overflow: ellipsis;
   white-space: nowrap;
+  opacity: 0.85;
 }
 
 .pv-toolbar-actions {
   display: flex;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: 4px;
+  max-width: 100%;
   margin-left: auto;
 }
 
@@ -2726,6 +2812,12 @@ textarea:focus-visible {
 
 @media (max-width: 980px) {
   .secondary-sidebar {
+    display: none;
+  }
+
+  /* Provider 元信息保留但降级：窄视口先让位给语言方向。 */
+  .pv-provider,
+  .pv-meta-sep {
     display: none;
   }
 

@@ -1,100 +1,29 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-labelledby="icon-title">
-  <title id="icon-title">Markdown Bilingual Sync icon</title>
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#0D2742"/>
-      <stop offset="1" stop-color="#071827"/>
-    </linearGradient>
-    <radialGradient id="bgGlow" cx="50%" cy="45%" r="62%">
-      <stop offset="0" stop-color="#1F5B8C" stop-opacity=".5"/>
-      <stop offset="1" stop-color="#0B1F33" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#1B4B73"/>
-      <stop offset="1" stop-color="#0E2C49"/>
-    </linearGradient>
-    <linearGradient id="leftPane" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#2A6699"/>
-      <stop offset="1" stop-color="#16405F"/>
-    </linearGradient>
-    <linearGradient id="rightPane" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#123E61"/>
-      <stop offset="1" stop-color="#0A2238"/>
-    </linearGradient>
-    <linearGradient id="topLight" x1="0" y1="0" x2="0.65" y2="0.65">
-      <stop offset="0" stop-color="#FFFFFF" stop-opacity=".2"/>
-      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
-    </linearGradient>
-    <linearGradient id="flap" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#EAF3FB"/>
-      <stop offset="1" stop-color="#8CADC7"/>
-    </linearGradient>
-    <filter id="tileShadow" x="-30%" y="-30%" width="160%" height="170%">
-      <feDropShadow dx="0" dy="26" stdDeviation="30" flood-color="#000000" flood-opacity=".55"/>
-    </filter>
-    <filter id="glyphShadow" x="-30%" y="-30%" width="160%" height="160%">
-      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#000000" flood-opacity=".32"/>
-    </filter>
-    <filter id="seamGlow" x="-200%" y="-20%" width="500%" height="140%">
-      <feGaussianBlur stdDeviation="12"/>
-    </filter>
-    <filter id="arrowGlow" x="-80%" y="-120%" width="260%" height="340%">
-      <feGaussianBlur stdDeviation="8"/>
-    </filter>
-    <filter id="arrowShadow" x="-30%" y="-140%" width="160%" height="380%">
-      <feDropShadow dx="0" dy="0" stdDeviation="6" flood-color="#000000" flood-opacity=".55"/>
-    </filter>
-    <clipPath id="tileClip">
-      <rect x="70" y="70" width="884" height="884" rx="190"/>
-    </clipPath>
-  </defs>
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="icon-title icon-desc">
+  <title id="icon-title">Markdown Bilingual Sync</title>
+  <desc id="icon-desc">Markdown and translated documents connected by synchronization arrows.</desc>
+  <!-- Editable production rendition of the generated design. Paths only: no fonts or external resources. -->
+  <rect width="512" height="512" fill="#0B1F33"/>
 
-  <rect width="1024" height="1024" fill="url(#bg)"/>
-  <rect width="1024" height="1024" fill="url(#bgGlow)"/>
+  <!-- Translated document and folded corner. -->
+  <path d="M248 98H364Q370 98 376 105L434 164Q440 170 440 180V328C440 348 423 364 403 364H250C230 364 215 348 215 329V131C215 112 229 98 248 98Z" fill="#31E4C0"/>
+  <path d="M374 104V143Q374 161 392 161H431Z" fill="#04C6A5"/>
 
-  <rect x="70" y="70" width="884" height="884" rx="190" fill="#06131F" filter="url(#tileShadow)"/>
+  <!-- Source document; the bottom-right tab accommodates the sync mark. -->
+  <path d="M117 120H228Q235 120 241 128L283 171Q292 180 292 190V300C310 304 321 317 321 335V364C321 383 306 398 287 398H117C97 398 81 382 81 362V156C81 136 97 120 117 120Z" fill="#F8F4E9"/>
+  <path d="M228 120C240 120 245 126 248 138L253 156C256 168 260 172 272 172H283L241 128C237 123 233 121 228 120Z" fill="#0B1F33"/>
 
-  <g clip-path="url(#tileClip)">
-    <rect x="70" y="70" width="884" height="884" fill="url(#tile)"/>
-    <rect x="70" y="70" width="442" height="884" fill="url(#leftPane)"/>
-    <rect x="512" y="70" width="442" height="884" fill="url(#rightPane)"/>
-    <rect x="70" y="70" width="884" height="884" fill="url(#topLight)"/>
+  <!-- Markdown M. -->
+  <path d="M123 189H160L186 235L220 189H249V292H216V233L189 279H183L152 233V292H123Z" fill="#0B1F33"/>
 
-    <rect x="498" y="86" width="28" height="852" fill="#22D3EE" opacity=".32" filter="url(#seamGlow)"/>
-    <rect x="510" y="86" width="4" height="852" fill="#22D3EE" opacity=".95"/>
-
-    <g stroke="#BBD4E8" stroke-width="10" stroke-linecap="round" opacity=".22">
-      <line x1="150" y1="838" x2="300" y2="838"/>
-      <line x1="150" y1="866" x2="260" y2="866"/>
-      <line x1="150" y1="894" x2="220" y2="894"/>
-      <line x1="724" y1="838" x2="874" y2="838"/>
-      <line x1="764" y1="866" x2="874" y2="866"/>
-      <line x1="804" y1="894" x2="874" y2="894"/>
-    </g>
-
-    <g fill="#22D3EE" opacity=".4" filter="url(#arrowGlow)">
-      <path d="M 350 512 L 452 458 L 452 566 Z"/>
-      <path d="M 630 512 L 528 458 L 528 566 Z"/>
-      <rect x="400" y="484" width="180" height="56" rx="28"/>
-    </g>
-    <g fill="#F8FAFC" filter="url(#arrowShadow)">
-      <path d="M 350 512 L 452 458 L 452 566 Z"/>
-      <path d="M 630 512 L 528 458 L 528 566 Z"/>
-      <rect x="400" y="484" width="180" height="56" rx="28"/>
-    </g>
-
-    <g filter="url(#glyphShadow)">
-      <text x="230" y="512" text-anchor="middle" dominant-baseline="central" font-family="Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-weight="900" font-size="320" fill="#F8FAFC">A</text>
-      <text x="790" y="512" text-anchor="middle" dominant-baseline="central" font-family="Microsoft YaHei UI, Microsoft YaHei, Noto Sans SC, sans-serif" font-weight="700" font-size="300" fill="#F8FAFC">文</text>
-    </g>
-
-    <g>
-      <path d="M 790 70 L 954 70 L 954 234 C 900 214 836 166 790 70 Z" fill="url(#flap)"/>
-      <path d="M 790 70 C 836 166 900 214 954 234" fill="none" stroke="#06131F" stroke-width="8" opacity=".3"/>
-      <path d="M 790 70 L 954 70" stroke="#FFFFFF" stroke-width="2" opacity=".35"/>
-    </g>
+  <!-- 文 as outlines, avoiding differences between installed CJK fonts. -->
+  <g fill="#0B1F33">
+    <path d="M349 189L367 185L374 205H355Z"/>
+    <path d="M310 204H419V220H310Z"/>
+    <path d="M326 217H346C353 243 370 263 419 280L410 298C360 279 339 254 326 217Z"/>
+    <path d="M384 217H405C394 252 365 280 319 298L309 282C352 266 374 246 384 217Z"/>
   </g>
 
-  <rect x="71.5" y="71.5" width="881" height="881" rx="188.5" fill="none" stroke="#5B84A6" stroke-width="3" opacity=".55"/>
-  <rect x="78" y="78" width="868" height="868" rx="182" fill="none" stroke="#FFFFFF" stroke-width="2" opacity=".08"/>
+  <!-- Opposing arrows with generous spacing for small extension-list sizes. -->
+  <path d="M184 315H258V305Q258 299 264 303L290 322Q295 325 290 329L264 347Q258 351 258 345V334H184Q180 334 180 330V319Q180 315 184 315Z" fill="#0B1F33"/>
+  <path d="M211 341V353H286Q290 353 290 357V368Q290 372 286 372H211V384Q211 389 206 386L180 367Q175 364 180 360L206 341Q211 338 211 341Z" fill="#04C6A5"/>
 </svg>

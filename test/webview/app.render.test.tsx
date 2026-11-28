@@ -33,7 +33,16 @@ describe("preview rendering", () => {
     const text = harness.text.preview;
 
     expect(screen.getByRole("heading", { level: 1, name: "demo.md" })).toBeTruthy();
-    expect(screen.getByText(/en → zh-CN · Mock Provider/)).toBeTruthy();
+    const languageBar = container.querySelector(".pv-langbar") as HTMLElement;
+    expect(languageBar).toBeTruthy();
+    expect(languageBar.getAttribute("role")).toBe("group");
+    expect(
+      Array.from(languageBar.querySelectorAll(".pv-lang-code")).map(
+        (node) => node.textContent,
+      ),
+    ).toEqual(["en", "zh-CN"]);
+    // Provider 元信息保留在语言方向之外，作为次要信息。
+    expect(screen.getByText("Mock Provider")).toBeTruthy();
     expect(screen.getByRole("button", { name: text.toolbar.sync })).toBeTruthy();
     expect(screen.getByRole("button", { name: text.toolbar.export })).toBeTruthy();
     expect(screen.getByTitle(text.toolbar.refresh)).toBeTruthy();

@@ -445,14 +445,42 @@ export class BatchTranslationCoordinator implements TranslationProvider {
             : {}),
           onRetry: (info) => {
             const ids = info.itemIds;
-            const targets = ids?.length
-              ? calls.filter((call) =>
-                  ids.some((id) => id.startsWith(`mbsq_${call.id}_`)),
-                )
-              : calls;
-            for (const call of targets) {
+            // 复合 id 先还原为各调用自己的原始 id；同一调用最多上报一次，
+            // 避免一个批次事件被多个目标重复计数。已取消的调用不再记重试。
+            const targets: Array<{
+              call: PendingCall;
+              itemIds?: readonly string[];
+            }> = [];
+            if (!ids || ids.length === 0) {
+              for (const call of calls) {
+                if (!call.aborted) {
+                  targets.push({ call });
+                }
+              }
+            } else {
+              for (const call of calls) {
+                if (call.aborted) {
+                  continue;
+                }
+                const originalIds: string[] = [];
+                for (const id of ids) {
+                  const entry = mapping.get(id);
+                  if (entry && entry.call === call) {
+                    originalIds.push(entry.originalId);
+                  }
+                }
+                if (originalIds.length === 0) {
+                  continue;
+                }
+                targets.push({ call, itemIds: [...new Set(originalIds)] });
+              }
+            }
+            for (const { call, itemIds } of targets) {
               try {
-                call.request.onRetry?.(info);
+                // 未命中本调用块 id 的重试不记到这个任务上。
+                call.request.onRetry?.(
+                  itemIds ? { ...info, itemIds } : info,
+                );
               } catch {
                 /* 诊断不应中断翻译 */
               }

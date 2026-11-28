@@ -106,6 +106,12 @@
         "icon": "$(refresh)"
       },
       {
+        "command": "markdownBilingualSync.openPreviewSource",
+        "title": "%command.openPreviewSource.title%",
+        "category": "%command.category%",
+        "icon": "$(go-to-file)"
+      },
+      {
         "command": "markdownBilingualSync.openTaskPanel",
         "title": "%command.openTaskPanel.title%",
         "category": "%command.category%",
@@ -181,6 +187,24 @@
         "title": "%command.clearApiKey.title%",
         "category": "%command.category%",
         "icon": "$(trash)"
+      },
+      {
+        "command": "markdownBilingualSync.translationSettings",
+        "title": "%command.translationSettings.title%",
+        "category": "%command.category%",
+        "icon": "$(settings-gear)"
+      },
+      {
+        "command": "markdownBilingualSync.manageGlossaries",
+        "title": "%command.manageGlossaries.title%",
+        "category": "%command.category%",
+        "icon": "$(book)"
+      },
+      {
+        "command": "markdownBilingualSync.batchOperations",
+        "title": "%command.batchOperations.title%",
+        "category": "%command.category%",
+        "icon": "$(run-all)"
       },
       {
         "command": "markdownBilingualSync.task.cancelAll",
@@ -531,112 +555,119 @@
           "command": "markdownBilingualSync.openPreview",
           "when": "(editorLangId == markdown || editorLangId == skill)",
           "group": "navigation"
-        },
-        {
-          "command": "markdownBilingualSync.syncFile",
-          "when": "(editorLangId == markdown || editorLangId == skill)",
-          "group": "navigation"
-        },
-        {
-          "command": "markdownBilingualSync.retranslateStale",
-          "when": "(editorLangId == markdown || editorLangId == skill)",
-          "group": "navigation"
-        },
-        {
-          "command": "markdownBilingualSync.retranslateAll",
-          "when": "(editorLangId == markdown || editorLangId == skill)",
-          "group": "navigation"
-        },
-        {
-          "command": "markdownBilingualSync.exportTranslation",
-          "when": "(editorLangId == markdown || editorLangId == skill)",
-          "group": "navigation"
-        },
-        {
-          "command": "markdownBilingualSync.editTranslation",
-          "when": "(editorLangId == markdown || editorLangId == skill)",
-          "group": "navigation"
         }
       ],
       "commandPalette": [
         {
-          "command": "markdownBilingualSync.translateFile",
-          "when": "(editorLangId == markdown || editorLangId == skill)"
-        },
-        {
           "command": "markdownBilingualSync.openPreview",
-          "when": "(editorLangId == markdown || editorLangId == skill)"
-        },
-        {
-          "command": "markdownBilingualSync.syncFile",
-          "when": "(editorLangId == markdown || editorLangId == skill)"
-        },
-        {
-          "command": "markdownBilingualSync.retranslateStale",
-          "when": "(editorLangId == markdown || editorLangId == skill)"
-        },
-        {
-          "command": "markdownBilingualSync.retranslateAll",
-          "when": "(editorLangId == markdown || editorLangId == skill)"
-        },
-        {
-          "command": "markdownBilingualSync.exportTranslation",
-          "when": "(editorLangId == markdown || editorLangId == skill)"
-        },
-        {
-          "command": "markdownBilingualSync.editTranslation",
-          "when": "(editorLangId == markdown || editorLangId == skill)"
-        },
-        {
-          "command": "markdownBilingualSync.refreshPreview",
           "when": "(editorLangId == markdown || editorLangId == skill)"
         },
         {
           "command": "markdownBilingualSync.openTaskPanel"
         },
         {
-          "command": "markdownBilingualSync.clearAllCaches"
-        },
-        {
-          "command": "markdownBilingualSync.clearCache",
-          "when": "(editorLangId == markdown || editorLangId == skill)"
-        },
-        {
-          "command": "markdownBilingualSync.importTranslation",
-          "when": "(editorLangId == markdown || editorLangId == skill)"
-        },
-        {
-          "command": "markdownBilingualSync.batchTranslateFolder"
-        },
-        {
-          "command": "markdownBilingualSync.batchExportFolder"
-        },
-        {
-          "command": "markdownBilingualSync.editGlossary"
-        },
-        {
-          "command": "markdownBilingualSync.applyProviderPreset"
-        },
-        {
-          "command": "markdownBilingualSync.setApiKey"
-        },
-        {
-          "command": "markdownBilingualSync.testApiConnection"
-        },
-        {
-          "command": "markdownBilingualSync.clearApiKey"
-        },
-        {
-          "command": "markdownBilingualSync.task.cancelAll"
-        },
-        {
-          "command": "markdownBilingualSync.task.clearFinished"
-        },
-        {
           "command": "markdownBilingualSync.task.openOutput"
         },
         {
-          "command": "markdownBilingualSync.task.languages"
+          "command": "markdownBilingualSync.translationSettings"
+        },
+        {
+          "command": "markdownBilingualSync.manageGlossaries"
+        },
+        {
+          "command": "markdownBilingualSync.batchOperations"
+        },
+        {
+          "command": "markdownBilingualSync.syncFile",
+          "when": "markdownBilingualSync.previewActive || activeWebviewPanelId == markdownBilingualSync.preview"
+        },
+        {
+          "command": "markdownBilingualSync.retranslateStale",
+          "when": "markdownBilingualSync.previewActive || activeWebviewPanelId == markdownBilingualSync.preview"
+        },
+        {
+          "command": "markdownBilingualSync.retranslateAll",
+          "when": "markdownBilingualSync.previewActive || activeWebviewPanelId == markdownBilingualSync.preview"
+        },
+        {
+          "command": "markdownBilingualSync.exportTranslation",
+          "when": "markdownBilingualSync.previewActive || activeWebviewPanelId == markdownBilingualSync.preview"
+        },
+        {
+          "command": "markdownBilingualSync.importTranslation",
+          "when": "markdownBilingualSync.previewActive || activeWebviewPanelId == markdownBilingualSync.preview"
+        },
+        {
+          "command": "markdownBilingualSync.refreshPreview",
+          "when": "markdownBilingualSync.previewActive || activeWebviewPanelId == markdownBilingualSync.preview"
+        },
+        {
+          "command": "markdownBilingualSync.editTranslation",
+          "when": "markdownBilingualSync.previewActive || activeWebviewPanelId == markdownBilingualSync.preview"
+        },
+        {
+          "command": "markdownBilingualSync.openCacheFolder",
+          "when": "markdownBilingualSync.previewActive || activeWebviewPanelId == markdownBilingualSync.preview"
+        },
+        {
+          "command": "markdownBilingualSync.clearCache",
+          "when": "markdownBilingualSync.previewActive || activeWebviewPanelId == markdownBilingualSync.preview"
+        },
+        {
+          "command": "markdownBilingualSync.openPreviewSource",
+          "when": "markdownBilingualSync.previewActive || activeWebviewPanelId == markdownBilingualSync.preview"
+        },
+        {
+          "command": "markdownBilingualSync.translateFile",
+          "when": "false"
+        },
+        {
+          "command": "markdownBilingualSync.clearAllCaches",
+          "when": "false"
+        },
+        {
+          "command": "markdownBilingualSync.editGlossary",
+          "when": "false"
+        },
+        {
+          "command": "markdownBilingualSync.editScopedGlossary",
+          "when": "false"
+        },
+        {
+          "command": "markdownBilingualSync.applyProviderPreset",
+          "when": "false"
+        },
+        {
+          "command": "markdownBilingualSync.setApiKey",
+          "when": "false"
+        },
+        {
+          "command": "markdownBilingualSync.testApiConnection",
+          "when": "false"
+        },
+        {
+          "command": "markdownBilingualSync.clearApiKey",
+          "when": "false"
+        },
+        {
+          "command": "markdownBilingualSync.batchTranslateFolder",
+          "when": "false"
+        },
+        {
+          "command": "markdownBilingualSync.batchExportFolder",
+          "when": "false"
+        },
+        {
+          "command": "markdownBilingualSync.task.cancelAll",
+          "when": "false"
+        },
+        {
+          "command": "markdownBilingualSync.task.clearFinished",
+          "when": "false"
+        },
+        {
+          "command": "markdownBilingualSync.task.languages",
+          "when": "false"
         },
         {
           "command": "markdownBilingualSync.task.openSource",

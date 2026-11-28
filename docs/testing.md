@@ -57,6 +57,8 @@ CI 会依次执行 `npm ci`、`typecheck`、`test`、`package`。本地提交前
 | `refreshQueue.test.ts` | 预览自动刷新调度：250ms 进度合并、300ms 源文去抖、阻塞挂起/解除、最终刷新优先级、哈希跳过 |
 | `syncProgress.test.ts` | 逐批缓存快照、非 partial 模式快照、回调异常不中断翻译 |
 | `taskMonitor.test.ts` | 任务状态机、取消、历史快照 |
+| `operationScheduler.test.ts` / `retryDiagnostics.test.ts` | 任务生命周期日志、重试序号/具体原因、零重试汇总、取消、日志异常隔离与脱敏 |
+| `commands/menuContributions.test.ts` / `previewContext.test.ts` / `integration/previewManagerContext.test.ts` | 右键仅预览、精简命令面板、预览专属命令、多预览切换与失活上下文；真实 PreviewManager 接线的首次 panel.active 采样与 F1/关闭回归 |
 | `language.test.ts` | markdown/skill 支持、manifest 激活与菜单条件、assistantLanguage 解析与设置声明 |
 | `documentMetadata.test.ts` | frontmatter 白名单（含 name）、列表/块值、截断、相对路径与 frontmatter 剥离 |
 | `evaluationMetrics.test.ts` | 遗漏/回显、受保护片段、术语、结构、frontmatter、参考相似度等评估指标 |
@@ -74,6 +76,7 @@ CI 会依次执行 `npm ci`、`typecheck`、`test`、`package`。本地提交前
 | `taskViewProvider.test.ts` | 任务 TreeView 节点、状态图标/详情、语言切换作用域与交换回滚 |
 | `appShell.test.ts` | 原生预览首屏 CSP、资源 URI、初始状态 JSON、文案注入与转义 |
 | `webview/app.render.test.tsx` | 首屏、统计、模式/布局切换、分栏只读、空状态、控件无障碍名称 |
+| `webview/app.language.test.tsx` / `webview/app.menu.test.tsx` | 仅语言标签的紧凑方向、工具栏按内容换行、菜单真实按下顺序、同按钮关闭/异按钮切换、Esc 与焦点 |
 | `webview/app.scroll.test.tsx` | 虚拟块几何下的分栏双向同步、仅原文/仅译文切换位置还原、顶部/底部对齐 |
 | `webview/app.editing.test.tsx` | 译文/原文编辑、待插入/独立译文、插入、删除/撤销、链接、菜单键盘导航、滚动关闭菜单、选择文本不误触编辑 |
 | `webview/app.summary.test.tsx` | 文档简报/brief/术语卡内容自适应与分侧揭示、内联编辑/焦点恢复、assist 开关、提示条/toast、宿主刷新时草稿保持、忙碌、脚注 |
@@ -184,9 +187,10 @@ npm run ui:matrix
 脚本先由 `render-sample` 生成 `tmp/preview-matrix-{dark,light,hc}.html` 与 `preview-empty-*.html`，再用 headless Edge 驱动生产 Webview 脚本，输出到 `artifacts/ui-matrix/`：
 
 - 三主题 × 三布局（columns/stacked/split）× 三模式（bilingual/source/target）= 27 张；
-- 每主题另拍 summary、brief、glossary、glossary-edit、annotations、export-dialog、source-dialog、editing、block-menu、split-readonly、busy、narrow(900×900)、empty，共 66 张；
+- 每主题另拍 summary、brief、glossary、glossary-edit、annotations、export-dialog、source-dialog、editing、block-menu、selection、task-activity、split-readonly、busy、narrow(900×900)、language-direction-medium(640×900)、language-direction-compact(480×900)、empty；连同基础布局/模式共 78 张，并断言工具栏在 820px / 640px 保持同行；
 - `manifest.json` 记录视口、实际 PNG 尺寸、布局/模式/只读状态、横向溢出与控制台错误；
 - 每个主题还会验证分栏“仅原文 → 仅译文 → 仅原文 → 双语”的滚动落点，要求另一侧回到同一块；
+- 三点菜单使用 CDP 真实鼠标按下/松开验证同一工具栏/块按钮再次点击关闭、外部点击与 Esc 关闭，不能只调用 DOM `.click()` 代替真实事件顺序；
 - `index.html` 是联系表，`report.md` 是汇总；
 - 任一状态出现横向溢出、运行时异常或尺寸不一致，脚本以非零退出。
 
@@ -263,15 +267,16 @@ code --user-data-dir "<repo>/tmp/dev-user" \
 
 建议验证：
 
-1. **入口**：Markdown 与 `languageId=skill` 的文件都能看到命令/标题栏入口。
+1. **入口与上下文**：Markdown 与 `languageId=skill` 的右键仅有“打开双语预览”，标题栏入口保留；普通命令面板为聚合入口，预览激活时增加文档操作。打开两个预览并切换/F1操作，确认源文件跟随活动预览；切到无关编辑器后不再使用旧预览上下文。
 2. **同步**：Mock 同步生成缓存；块状态、统计、警告正确。
 3. **摘要**：生成、编辑、保存、清除；源文修改后显示过期但仍参与上下文；两个 assist 开关有悬停说明。
-4. **分栏**：只读切换、滚动同步、滚动位置保持、块级 ⋯ 菜单。
+4. **分栏与工具栏**：只读切换、滚动同步、滚动位置保持；三点菜单同按钮点击关闭、不同按钮切换、外部/Esc关闭；语言方向在普通和窄窗口、深浅/高对比主题中清晰可见。
 5. **编辑**：译文编辑锁定；译文删除/撤销；target-only 插入/删除/回译。
 6. **原文写回**：暂存编辑/删除/插入 → diff 确认 → 写回；源文变化后暂存失效。
 7. **导出/导入**：导出 diff modal、批量导出确认、结构不一致的导入被拒绝。
 8. **批量与任务**：目录批量翻译、单文件取消、取消全部、任务面板与状态栏。
 9. **重启**：布局偏好保留；只读状态重置。
+10. **重试日志**：通过“查看插件日志”查看任务开始/结束与重试原因。自动化用假网络覆盖 429、超时、校验失败等场景；日志明确 retry 与 attempt，结束行含 retries=0 或累计值，不含密钥、鉴权头或文档正文。
 
 测试结束后关闭窗口；`tmp/` 与 `artifacts/` 已被 `.gitignore` 忽略，不要提交。
 

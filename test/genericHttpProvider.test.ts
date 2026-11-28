@@ -1,5 +1,5 @@
 /** 测试：通用 HTTP Provider 的模板、脱敏与错误处理。 */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   GenericHttpTranslationProvider,
   type GenericHttpProviderConfig,
@@ -7,6 +7,7 @@ import {
 import type {
   TranslationItem,
   TranslationRequest,
+  TranslationRetryInfo,
 } from "../src/translation/types";
 import {
   ConcurrencyLimiter,
@@ -294,6 +295,96 @@ describe("GenericHttpTranslationProvider", () => {
       provider.translate(request([item("a", "Hello.")])),
     ).resolves.toEqual([{ id: "a", text: "重试成功" }]);
     expect(calls).toHaveLength(2);
+  });
+
+  it("reports retry status and a sanitized reason for a retryable HTTP status", async () => {
+    const retries: TranslationRetryInfo[] = [];
+    let attempts = 0;
+    const { provider } = createProvider(async () => {
+      attempts += 1;
+      return attempts === 1
+        ? jsonResponse(
+            { error: { message: "rate limited for key secret-key-123" } },
+            429,
+          )
+        : jsonResponse({ translation: "重试成功" });
+    });
+
+    const results = await provider.translate({
+      ...request([item("a", "Hello.")]),
+      onRetry: (info) => retries.push(info),
+    });
+
+    expect(results).toEqual([{ id: "a", text: "重试成功" }]);
+    expect(retries).toHaveLength(1);
+    expect(retries[0]?.reasons).toEqual(["http"]);
+    expect(retries[0]?.attempt).toBe(2);
+    expect(retries[0]?.status).toBe(429);
+    expect(retries[0]?.delayMs).toBe(0);
+    expect(retries[0]?.detail).toBe("HTTP 429 rate limit");
+    const serialized = JSON.stringify(retries[0]);
+    expect(serialized).not.toContain("secret-key-123");
+    expect(serialized).not.toContain("rate limited for key");
+  });
+
+  it("reports a sanitized network retry detail without the configured key", async () => {
+    const retries: TranslationRetryInfo[] = [];
+    const { provider } = createProvider(async () => {
+      throw new Error("socket closed for key=secret-key-123");
+    });
+
+    await expect(
+      provider.translate({
+        ...request([item("a", "Hello.")]),
+        onRetry: (info) => retries.push(info),
+      }),
+    ).rejects.toThrow();
+
+    expect(retries).toHaveLength(1);
+    expect(retries[0]?.reasons).toEqual(["http"]);
+    expect(retries[0]?.attempt).toBe(2);
+    expect(retries[0]?.detail).toContain("network error");
+    const serialized = JSON.stringify(retries[0]);
+    expect(serialized).not.toContain("secret-key-123");
+  });
+
+  it("reports a timeout retry detail", async () => {
+    vi.useFakeTimers();
+    try {
+      const retries: TranslationRetryInfo[] = [];
+      let calls = 0;
+      const { provider } = createProvider(
+        async (_url, init) => {
+          calls += 1;
+          if (calls === 1) {
+            return new Promise<Response>((_resolve, reject) => {
+              init?.signal?.addEventListener("abort", () =>
+                reject(new DOMException("Aborted", "AbortError")),
+              );
+            });
+          }
+          return jsonResponse({ translation: "重试成功" });
+        },
+        { timeoutMs: 1_000 },
+      );
+
+      const pending = provider.translate({
+        ...request([item("a", "Hello.")]),
+        onRetry: (info) => retries.push(info),
+      });
+      await vi.advanceTimersByTimeAsync(1_100);
+      await expect(pending).resolves.toEqual([
+        { id: "a", text: "重试成功" },
+      ]);
+
+      expect(retries).toHaveLength(1);
+      expect(retries[0]?.reasons).toEqual(["http"]);
+      expect(retries[0]?.attempt).toBe(2);
+      expect(retries[0]?.detail).toBe("timeout after 1s");
+      expect(retries[0]?.status).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("rejects non-JSON responses in json mode", async () => {

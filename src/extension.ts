@@ -362,6 +362,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const operationScheduler = new OperationScheduler(
     taskMonitor,
     getTranslationConcurrency,
+    (line) => output.appendLine(line),
   );
   context.subscriptions.push({
     dispose: () => operationScheduler.dispose(),
@@ -501,6 +502,38 @@ export function activate(context: vscode.ExtensionContext): void {
   };
 
   /**
+   * QuickPick 弹出前捕获目标文件：显式参数优先，其次当前 active 预览，最后活动编辑器。
+   * 聚合入口在弹窗之前调用，避免弹窗期间焦点变化落到其他编辑器。
+   */
+  const captureDocumentUri = (explicit?: unknown): vscode.Uri | undefined => {
+    if (explicit instanceof vscode.Uri) {
+      return explicit;
+    }
+    const previewUri = previewManager.activePreviewUri;
+    if (previewUri) {
+      return previewUri;
+    }
+    const editor = vscode.window.activeTextEditor;
+    if (editor && isSupportedLanguageId(editor.document.languageId)) {
+      return editor.document.uri;
+    }
+    return undefined;
+  };
+
+  /**
+   * 解析命令目标文件：活动预览优先于活动编辑器；都没有时提示先打开文档。
+   */
+  const resolveCommandUri = (explicit?: unknown): vscode.Uri | undefined => {
+    const uri = captureDocumentUri(explicit);
+    if (!uri) {
+      void vscode.window.showWarningMessage(
+        UI_TEXT.extension.openMarkdownFirst,
+      );
+    }
+    return uri;
+  };
+
+  /**
    * 执行单文件同步（sync / stale / all），并同步任务监控器与预览。
    *
    * @param sourceUri 源 Markdown 文件
@@ -548,7 +581,7 @@ export function activate(context: vscode.ExtensionContext): void {
                   },
                   signal,
                   undefined,
-                  () => recordRetry(),
+                  (info) => recordRetry(info),
                   onCacheProgress,
                 )
               : await syncService.sync(
@@ -560,7 +593,7 @@ export function activate(context: vscode.ExtensionContext): void {
                   signal,
                   true,
                   undefined,
-                  () => recordRetry(),
+                  (info) => recordRetry(info),
                   onCacheProgress,
                 );
           const { result } = outcome;
@@ -618,7 +651,7 @@ export function activate(context: vscode.ExtensionContext): void {
    */
   const register = (
     command: string,
-    action: (...args: never[]) => unknown,
+    action: (...args: unknown[]) => unknown,
   ): void => {
     context.subscriptions.push(
       vscode.commands.registerCommand(command, action),
@@ -631,9 +664,9 @@ export function activate(context: vscode.ExtensionContext): void {
    * 单文件翻译/同步的共享实现：翻译当前活动 Markdown 文件并打开预览。
    * translateFile 与 syncFile 行为完全一致，保留两个命令 ID 仅为兼容既有菜单/键位。
    */
-  const translateActiveMarkdown = (): Promise<void> =>
+  const translateActiveMarkdown = (explicit?: unknown): Promise<void> =>
     handleErrors(async () => {
-      const uri = activeMarkdownUri();
+      const uri = resolveCommandUri(explicit);
       if (uri) {
         await runSync(uri, "sync", true);
       }
@@ -664,9 +697,9 @@ export function activate(context: vscode.ExtensionContext): void {
   );
 
   // 重译过期块：命令入口先做全量确认，预览面板内则按过期数量确认。
-  register("markdownBilingualSync.retranslateStale", () =>
+  register("markdownBilingualSync.retranslateStale", (explicit?: unknown) =>
     handleErrors(async () => {
-      const uri = activeMarkdownUri();
+      const uri = resolveCommandUri(explicit);
       if (!uri) {
         return;
       }
@@ -682,9 +715,9 @@ export function activate(context: vscode.ExtensionContext): void {
   );
 
   // 全部重译：译文锁定（human）块不会被覆盖，由 SyncService 保证。
-  register("markdownBilingualSync.retranslateAll", () =>
+  register("markdownBilingualSync.retranslateAll", (explicit?: unknown) =>
     handleErrors(async () => {
-      const uri = activeMarkdownUri();
+      const uri = resolveCommandUri(explicit);
       if (!uri) {
         return;
       }
@@ -700,9 +733,9 @@ export function activate(context: vscode.ExtensionContext): void {
   );
 
   // 导出：由预览面板展示 diff 并确认写入，命令本身只负责打开准备流程。
-  register("markdownBilingualSync.exportTranslation", () =>
+  register("markdownBilingualSync.exportTranslation", (explicit?: unknown) =>
     handleErrors(async () => {
-      const uri = activeMarkdownUri();
+      const uri = resolveCommandUri(explicit);
       if (uri) {
         await previewManager.beginExport(uri);
       }
@@ -710,9 +743,9 @@ export function activate(context: vscode.ExtensionContext): void {
   );
 
   // 直接打开缓存 Markdown，便于高级用户手工检查/编辑。
-  register("markdownBilingualSync.editTranslation", () =>
+  register("markdownBilingualSync.editTranslation", (explicit?: unknown) =>
     handleErrors(async () => {
-      const uri = activeMarkdownUri();
+      const uri = resolveCommandUri(explicit);
       if (uri) {
         await syncService.openCacheFile(uri);
       }
@@ -720,9 +753,9 @@ export function activate(context: vscode.ExtensionContext): void {
   );
 
   // 已打开则刷新，未打开则创建；区别于 openPreview 的“只打开”。
-  register("markdownBilingualSync.refreshPreview", () =>
+  register("markdownBilingualSync.refreshPreview", (explicit?: unknown) =>
     handleErrors(async () => {
-      const uri = activeMarkdownUri();
+      const uri = resolveCommandUri(explicit);
       if (uri) {
         if (previewManager.has(uri)) {
           previewManager.refresh(uri);
@@ -733,12 +766,22 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
   );
 
-  // 缓存目录：Markdown 活动编辑器按文件定位，否则打开全局缓存根目录。
-  register("markdownBilingualSync.openCacheFolder", () =>
+  // 预览激活时打开源文件：让 F1 在预览中也能快速跳到对应原文。
+  register("markdownBilingualSync.openPreviewSource", (explicit?: unknown) =>
     handleErrors(async () => {
-      const editor = vscode.window.activeTextEditor;
-      if (editor && isSupportedLanguageId(editor.document.languageId)) {
-        await syncService.openCacheFolder(editor.document.uri);
+      const uri = resolveCommandUri(explicit);
+      if (uri) {
+        await vscode.window.showTextDocument(uri, { preview: false });
+      }
+    }),
+  );
+
+  // 缓存目录：活动预览/活动编辑器按文件定位，否则打开全局缓存根目录。
+  register("markdownBilingualSync.openCacheFolder", (explicit?: unknown) =>
+    handleErrors(async () => {
+      const uri = captureDocumentUri(explicit);
+      if (uri) {
+        await syncService.openCacheFolder(uri);
       } else {
         await syncService.openGlobalCacheFolder();
       }
@@ -746,9 +789,9 @@ export function activate(context: vscode.ExtensionContext): void {
   );
 
   // 清理当前文件缓存：不可撤销，需二次确认；删除后刷新预览为空译文状态。
-  register("markdownBilingualSync.clearCache", () =>
+  register("markdownBilingualSync.clearCache", (explicit?: unknown) =>
     handleErrors(async () => {
-      const uri = activeMarkdownUri();
+      const uri = resolveCommandUri(explicit);
       if (!uri) {
         return;
       }
@@ -800,9 +843,9 @@ export function activate(context: vscode.ExtensionContext): void {
   );
 
   // 导入已有译文：选择文件、确认覆盖等交互都在预览面板会话中完成。
-  register("markdownBilingualSync.importTranslation", () =>
+  register("markdownBilingualSync.importTranslation", (explicit?: unknown) =>
     handleErrors(async () => {
-      const sourceUri = activeMarkdownUri();
+      const sourceUri = resolveCommandUri(explicit);
       if (sourceUri) {
         await previewManager.beginImport(sourceUri);
       }
@@ -883,7 +926,7 @@ export function activate(context: vscode.ExtensionContext): void {
                 signal,
                 true,
                 undefined,
-                () => recordRetry(),
+                (info) => recordRetry(info),
                 (cacheText) => previewManager.progress(file, cacheText),
               );
               const result = outcome.result;
@@ -1110,42 +1153,68 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
   );
 
-  // 用户术语表：全局或工作区；文档术语表随全文摘要保存在缓存中，在预览里编辑。
+  /**
+   * 术语表作用域选择：全局/工作区；editScopedGlossary 与 manageGlossaries 共用，
+   * 保证聚合入口与旧命令 ID 行为一致。
+   */
+  const openGlossaryPicker = async (
+    explicitUri: vscode.Uri | undefined,
+    title: string,
+  ): Promise<void> => {
+    // 不强制要求活动编辑器是 Markdown：从命令面板打开全局/工作区术语表也应可用。
+    const activeUri =
+      explicitUri ?? vscode.window.activeTextEditor?.document.uri;
+    const items: Array<vscode.QuickPickItem & { scope: GlossaryScope }> = [
+      {
+        label: UI_TEXT.extension.glossaryGlobal,
+        description: UI_TEXT.extension.glossaryGlobalDescription,
+        scope: "global",
+      },
+    ];
+    if (vscode.workspace.workspaceFolders?.length) {
+      items.push({
+        label: UI_TEXT.extension.glossaryWorkspace,
+        description: UI_TEXT.extension.glossaryWorkspaceDescription,
+        scope: "workspace",
+      });
+    }
+    const picked = await vscode.window.showQuickPick(items, {
+      title,
+      placeHolder: title,
+      ignoreFocusOut: true,
+    });
+    if (!picked) {
+      return;
+    }
+    if (picked.scope === "global") {
+      await glossaryStore.open();
+      return;
+    }
+    const opened = await glossaryStore.openWorkspaceGlossary(activeUri);
+    if (!opened) {
+      void vscode.window.showWarningMessage(
+        UI_TEXT.extension.glossaryNoWorkspace,
+      );
+    }
+  };
+
+  // 旧命令 ID 保留给快捷键/按钮；命令面板改由 manageGlossaries 聚合。
   register("markdownBilingualSync.editScopedGlossary", () =>
     handleErrors(async () => {
-      // 不强制要求活动编辑器是 Markdown：从命令面板打开全局/工作区术语表也应可用。
-      const activeUri = vscode.window.activeTextEditor?.document.uri;
-      const items: Array<vscode.QuickPickItem & { scope: GlossaryScope }> = [
-        {
-          label: UI_TEXT.extension.glossaryGlobal,
-          description: UI_TEXT.extension.glossaryGlobalDescription,
-          scope: "global",
-        },
-      ];
-      if (vscode.workspace.workspaceFolders?.length) {
-        items.push({
-          label: UI_TEXT.extension.glossaryWorkspace,
-          description: UI_TEXT.extension.glossaryWorkspaceDescription,
-          scope: "workspace",
-        });
-      }
-      const picked = await vscode.window.showQuickPick(items, {
-        title: UI_TEXT.extension.editScopedGlossaryTitle,
-        placeHolder: UI_TEXT.extension.editScopedGlossaryTitle,
-      });
-      if (!picked) {
-        return;
-      }
-      if (picked.scope === "global") {
-        await glossaryStore.open();
-        return;
-      }
-      const opened = await glossaryStore.openWorkspaceGlossary(activeUri);
-      if (!opened) {
-        void vscode.window.showWarningMessage(
-          UI_TEXT.extension.glossaryNoWorkspace,
-        );
-      }
+      await openGlossaryPicker(
+        undefined,
+        UI_TEXT.extension.editScopedGlossaryTitle,
+      );
+    }),
+  );
+
+  // 统一管理术语表：弹出前捕获当前预览/编辑器，弹窗后仍定位到同一文件。
+  register("markdownBilingualSync.manageGlossaries", () =>
+    handleErrors(async () => {
+      await openGlossaryPicker(
+        captureDocumentUri(),
+        UI_TEXT.extension.manageGlossariesTitle,
+      );
     }),
   );
 
@@ -1366,6 +1435,112 @@ export function activate(context: vscode.ExtensionContext): void {
       void vscode.window.showInformationMessage(
         UI_TEXT.extension.apiKeyCleared,
       );
+    }),
+  );
+
+  // ---- 聚合命令：命令面板只保留少量入口，内部仍复用既有命令 ID ----
+
+  // 翻译设置与维护：Provider、密钥与缓存维护集合，避免命令面板堆叠。
+  register("markdownBilingualSync.translationSettings", () =>
+    handleErrors(async () => {
+      // 弹出前捕获目标文件：弹窗期间焦点变化也不会把缓存动作落到其他编辑器。
+      const captured = captureDocumentUri();
+      const items: Array<
+        vscode.QuickPickItem & { run: () => Promise<void> }
+      > = [
+        {
+          label: UI_TEXT.extension.providerPresetTitle,
+          description: UI_TEXT.extension.providerPresetPlaceholder,
+          run: async () => {
+            await vscode.commands.executeCommand(
+              "markdownBilingualSync.applyProviderPreset",
+            );
+          },
+        },
+        {
+          label: UI_TEXT.extension.apiKeyInputTitle,
+          description: UI_TEXT.extension.translationSettingsApiKeyDescription,
+          run: async () => {
+            await vscode.commands.executeCommand(
+              "markdownBilingualSync.setApiKey",
+            );
+          },
+        },
+        {
+          label: UI_TEXT.extension.testProgressTitle,
+          run: async () => {
+            await vscode.commands.executeCommand(
+              "markdownBilingualSync.testApiConnection",
+            );
+          },
+        },
+        {
+          label: UI_TEXT.extension.clearApiKeyAction,
+          run: async () => {
+            await vscode.commands.executeCommand(
+              "markdownBilingualSync.clearApiKey",
+            );
+          },
+        },
+        {
+          label: UI_TEXT.extension.translationSettingsOpenCacheFolder,
+          run: async () => {
+            await vscode.commands.executeCommand(
+              "markdownBilingualSync.openCacheFolder",
+              captured,
+            );
+          },
+        },
+        {
+          label: UI_TEXT.extension.translationSettingsClearCurrentCache,
+          run: async () => {
+            await vscode.commands.executeCommand(
+              "markdownBilingualSync.clearCache",
+              captured,
+            );
+          },
+        },
+        {
+          label: UI_TEXT.extension.translationSettingsClearAllCaches,
+          run: async () => {
+            await vscode.commands.executeCommand(
+              "markdownBilingualSync.clearAllCaches",
+            );
+          },
+        },
+      ];
+      const picked = await vscode.window.showQuickPick(items, {
+        title: UI_TEXT.extension.translationSettingsTitle,
+        placeHolder: UI_TEXT.extension.translationSettingsPlaceholder,
+        ignoreFocusOut: true,
+      });
+      if (picked) {
+        await picked.run();
+      }
+    }),
+  );
+
+  // 批量操作：批量翻译/导出目录聚合，内部仍复用既有命令 ID 的确认与进度流程。
+  register("markdownBilingualSync.batchOperations", () =>
+    handleErrors(async () => {
+      const items: Array<vscode.QuickPickItem & { command: string }> = [
+        {
+          label: UI_TEXT.extension.batchOperationsTranslate,
+          command: "markdownBilingualSync.batchTranslateFolder",
+        },
+        {
+          label: UI_TEXT.extension.batchOperationsExport,
+          command: "markdownBilingualSync.batchExportFolder",
+        },
+      ];
+      const picked = await vscode.window.showQuickPick(items, {
+        title: UI_TEXT.extension.batchOperationsTitle,
+        placeHolder: UI_TEXT.extension.batchOperationsPlaceholder,
+        ignoreFocusOut: true,
+      });
+      if (picked) {
+        await vscode.commands.executeCommand(picked.command);
+      }
     }),
   );
 
