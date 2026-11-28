@@ -34,6 +34,8 @@ export interface PreviewAppState {
   model: PreviewModel;
   layout: PreviewLayout;
   readonly: PreviewReadonlyState;
+  /** 摘要面板中「全局/工作区术语」只读区是否显示；缺省按显示处理。 */
+  scopedGlossaryVisible?: boolean;
 }
 
 /** 宿主可以发送给预览页面的全部消息。 */

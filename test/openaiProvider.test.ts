@@ -6,6 +6,7 @@ import {
   buildSummarySystemPrompt,
   buildTranslationSystemPrompt,
   resolveChatCompletionsUrl,
+  resolvePurposeReasoningEffort,
   sanitizeRemoteMessage,
   selectGlossary,
   type OpenAIRetryInfo,
@@ -14,6 +15,7 @@ import {
 } from "../src/translation/openaiProvider";
 import type {
   ReviewRequest,
+  ThinkingDiagnostics,
   TranslationItem,
   TranslationRequest,
 } from "../src/translation/types";
@@ -24,6 +26,19 @@ import {
 import { MAX_ANNOTATIONS_PER_BLOCK } from "../src/annotations/types";
 import { MAX_DOCUMENT_GLOSSARY_ENTRIES } from "../src/glossary/glossary";
 import { summaryTargets } from "../src/translation/summaryLocks";
+import {
+  REASONING_EFFORTS,
+  THINKING_BUDGET_BY_STRENGTH,
+  isThinkingFieldUnsupported,
+  normalizeReasoningEffort,
+  normalizeThinkingBudget,
+  reasoningEffortRequestField,
+  resolveLegacyThinkingMode,
+  resolveReasoningEfforts,
+  resolveThinkingSettings,
+  thinkingBudgetForStrength,
+  thinkingRequestFields,
+} from "../src/translation/thinkingSettings";
 
 const BASE_CONFIG: OpenAIProviderConfig = {
   baseUrl: "https://api.example.com/v1",
@@ -2373,5 +2388,1222 @@ describe("OpenAI provider retry lifecycle", () => {
       }),
     ).rejects.toThrow();
     expect(calls).toHaveLength(1);
+  });
+});
+
+describe("thinking budget requests", () => {
+  const handler = async () =>
+    completion('{"items":[{"id":"b1","text":"你好。"}]}');
+
+  async function bodyFor(config: Partial<OpenAIProviderConfig>): Promise<{
+    enable_thinking?: boolean;
+    thinking_budget?: number;
+  }> {
+    const { provider, calls } = configuredProvider(handler, config);
+    await provider.translate(request([item("b1", "Hello.")]));
+    return JSON.parse(String(calls[0].init.body)) as {
+      enable_thinking?: boolean;
+      thinking_budget?: number;
+    };
+  }
+
+  it("maps strength budgets and clamps them into 128..32768", async () => {
+    expect((await bodyFor({ thinking: "enabled" })).thinking_budget).toBeUndefined();
+    expect(
+      (await bodyFor({ thinking: "enabled", thinkingBudget: 1024 }))
+        .thinking_budget,
+    ).toBe(1024);
+    expect(
+      (await bodyFor({ thinking: "enabled", thinkingBudget: 4096 }))
+        .thinking_budget,
+    ).toBe(4096);
+    expect(
+      (await bodyFor({ thinking: "enabled", thinkingBudget: 16384 }))
+        .thinking_budget,
+    ).toBe(16384);
+    expect(
+      (await bodyFor({ thinking: "enabled", thinkingBudget: 100 }))
+        .thinking_budget,
+    ).toBe(128);
+    expect(
+      (await bodyFor({ thinking: "enabled", thinkingBudget: 40_000 }))
+        .thinking_budget,
+    ).toBe(32768);
+    expect(
+      (await bodyFor({ thinking: "enabled", thinkingBudget: Number.NaN }))
+        .thinking_budget,
+    ).toBeUndefined();
+    expect(
+      (await bodyFor({
+        thinking: "enabled",
+        thinkingBudget: "2048" as unknown as number,
+      })).thinking_budget,
+    ).toBe(2048);
+  });
+
+  it("never sends a budget for disabled or default thinking", async () => {
+    const disabled = await bodyFor({ thinking: "disabled", thinkingBudget: 4096 });
+    expect(disabled).toMatchObject({ enable_thinking: false });
+    expect(disabled).not.toHaveProperty("thinking_budget");
+
+    const defaultMode = await bodyFor({
+      thinking: "default",
+      thinkingBudget: 4096,
+    });
+    expect(defaultMode.enable_thinking).toBeUndefined();
+    expect(defaultMode).not.toHaveProperty("thinking_budget");
+  });
+});
+
+describe("per-pipeline thinking isolation", () => {
+  const handler = async (call: FetchCall): Promise<Response> => {
+    const body = JSON.parse(String(call.init.body)) as {
+      messages: Array<{ content: string }>;
+    };
+    const system = body.messages[0]?.content ?? "";
+    if (system.includes("bilingual reviewer")) {
+      return completion('{"annotations":[]}');
+    }
+    if (system.includes("reference summary")) {
+      return completion("Summary text.");
+    }
+    return completion('{"items":[{"id":"b1","text":"你好。"}]}');
+  };
+
+  it("applies each switch only to its own request pipeline", async () => {
+    const { provider, calls } = configuredProvider(handler, {
+      thinkingByPurpose: {
+        translation: "disabled",
+        brief: "enabled",
+        review: "enabled",
+      },
+      thinkingBudget: 4096,
+    });
+
+    await provider.translate(request([item("b1", "Hello.")]));
+    await provider.summarize({
+      text: "# Workflow\n\nSteps.",
+      sourceLanguage: "en",
+      targetLanguage: "zh-CN",
+    });
+    await provider.review(reviewRequest());
+
+    const bodies = calls.map(
+      (call) =>
+        JSON.parse(String(call.init.body)) as {
+          enable_thinking?: boolean;
+          thinking_budget?: number;
+        },
+    );
+    expect(bodies).toHaveLength(3);
+    expect(bodies[0]).toMatchObject({ enable_thinking: false });
+    expect(bodies[0]).not.toHaveProperty("thinking_budget");
+    expect(bodies[1]).toMatchObject({
+      enable_thinking: true,
+      thinking_budget: 4096,
+    });
+    expect(bodies[2]).toMatchObject({
+      enable_thinking: true,
+      thinking_budget: 4096,
+    });
+  });
+
+  it("falls back to the legacy global mode only for pipelines without an explicit mode", async () => {
+    const { provider, calls } = configuredProvider(handler, {
+      thinking: "disabled",
+      thinkingByPurpose: { brief: "enabled" },
+    });
+
+    await provider.translate(request([item("b1", "Hello.")]));
+    await provider.summarize({
+      text: "# Workflow\n\nSteps.",
+      sourceLanguage: "en",
+      targetLanguage: "zh-CN",
+    });
+    await provider.review(reviewRequest());
+
+    const bodies = calls.map(
+      (call) =>
+        JSON.parse(String(call.init.body)) as { enable_thinking?: boolean },
+    );
+    expect(bodies).toHaveLength(3);
+    expect(bodies[0].enable_thinking).toBe(false);
+    expect(bodies[1].enable_thinking).toBe(true);
+    expect(bodies[2].enable_thinking).toBe(false);
+  });
+
+  it("uses the translation pipeline for the connection test", async () => {
+    const { provider, calls } = configuredProvider(
+      async () =>
+        completion(
+          '{"items":[{"id":"mbs-connection-test","text":"你好，这是一次连接测试。"}]}',
+        ),
+      { thinkingByPurpose: { translation: "enabled" }, thinkingBudget: 1024 },
+    );
+
+    const result = await provider.testConnection("en", "zh-CN");
+    expect(result.thinkingMode).toBe("enabled");
+    expect(result.thinkingBudget).toBe(1024);
+    const body = JSON.parse(String(calls[0].init.body)) as {
+      enable_thinking?: boolean;
+      thinking_budget?: number;
+    };
+    expect(body).toMatchObject({
+      enable_thinking: true,
+      thinking_budget: 1024,
+    });
+  });
+});
+
+describe("thinking settings resolution", () => {
+  it("uses honest defaults: translation off, brief and review on", () => {
+    const resolved = resolveThinkingSettings({});
+    expect(resolved.modes).toEqual({
+      translation: "disabled",
+      brief: "enabled",
+      review: "enabled",
+    });
+    expect(resolved.strength).toBe("default");
+    expect(resolved.budget).toBeUndefined();
+  });
+
+  it("keeps explicit switches independent and lets them win over legacy mode", () => {
+    const resolved = resolveThinkingSettings({
+      explicitSwitches: { translation: true, brief: false },
+      legacyMode: "enabled",
+      strength: "high",
+    });
+    expect(resolved.modes).toEqual({
+      translation: "enabled",
+      brief: "disabled",
+      review: "enabled",
+    });
+    expect(resolved.strength).toBe("high");
+    expect(resolved.budget).toBe(16384);
+  });
+
+  it("falls back to an explicitly configured legacy mode only when a switch is unset", () => {
+    expect(resolveThinkingSettings({ legacyMode: "disabled" }).modes).toEqual({
+      translation: "disabled",
+      brief: "disabled",
+      review: "disabled",
+    });
+    expect(resolveThinkingSettings({ legacyMode: "default" }).modes).toEqual({
+      translation: "default",
+      brief: "default",
+      review: "default",
+    });
+    expect(
+      resolveThinkingSettings({
+        legacyMode: "enabled",
+        explicitSwitches: { review: false },
+      }).modes,
+    ).toEqual({
+      translation: "enabled",
+      brief: "enabled",
+      review: "disabled",
+    });
+  });
+
+  it("maps strengths to the documented advisory budgets", () => {
+    expect(THINKING_BUDGET_BY_STRENGTH.low).toBe(1024);
+    expect(THINKING_BUDGET_BY_STRENGTH.medium).toBe(4096);
+    expect(THINKING_BUDGET_BY_STRENGTH.high).toBe(16384);
+    expect(THINKING_BUDGET_BY_STRENGTH.default).toBeUndefined();
+    expect(thinkingBudgetForStrength("low")).toBe(1024);
+    expect(thinkingBudgetForStrength("medium")).toBe(4096);
+    expect(thinkingBudgetForStrength("high")).toBe(16384);
+    expect(thinkingBudgetForStrength("default")).toBeUndefined();
+    expect(thinkingBudgetForStrength("bogus")).toBeUndefined();
+    expect(normalizeThinkingBudget(100)).toBe(128);
+    expect(normalizeThinkingBudget(40_000)).toBe(32768);
+    expect(normalizeThinkingBudget(undefined)).toBeUndefined();
+    expect(normalizeThinkingBudget("not a number")).toBeUndefined();
+  });
+
+  it("never sends a budget for disabled or default modes", () => {
+    expect(thinkingRequestFields("default", 4096)).toEqual({});
+    expect(thinkingRequestFields("disabled", 4096)).toEqual({
+      enable_thinking: false,
+    });
+    expect(thinkingRequestFields("enabled", undefined)).toEqual({
+      enable_thinking: true,
+    });
+    expect(thinkingRequestFields("enabled", 1024)).toEqual({
+      enable_thinking: true,
+      thinking_budget: 1024,
+    });
+  });
+
+  it("restores the legacy apiThinkingMode=default plus apiDisableThinking=true semantics", () => {
+    // 旧 resolveThinkingMode 在 default 时仍让旧布尔开关生效：两个键都存在时必须保持关闭。
+    expect(
+      resolveLegacyThinkingMode({
+        apiThinkingMode: "default",
+        apiDisableThinking: true,
+      }),
+    ).toBe("disabled");
+    expect(
+      resolveLegacyThinkingMode({
+        apiThinkingMode: "default",
+        apiDisableThinking: false,
+      }),
+    ).toBe("default");
+    expect(
+      resolveLegacyThinkingMode({ apiThinkingMode: "default" }),
+    ).toBe("default");
+    expect(
+      resolveLegacyThinkingMode({
+        apiThinkingMode: "enabled",
+        apiDisableThinking: true,
+      }),
+    ).toBe("enabled");
+    expect(
+      resolveLegacyThinkingMode({
+        apiThinkingMode: "disabled",
+        apiDisableThinking: false,
+      }),
+    ).toBe("disabled");
+    expect(
+      resolveLegacyThinkingMode({ apiDisableThinking: true }),
+    ).toBe("disabled");
+    expect(resolveLegacyThinkingMode({})).toBeUndefined();
+    expect(
+      resolveLegacyThinkingMode({ apiThinkingMode: "bogus" }),
+    ).toBeUndefined();
+
+    // 旧 legacy 模式解析后，三个管线都沿用旧语义（含 brief/review），不被新默认覆盖。
+    expect(
+      resolveThinkingSettings({
+        legacyMode: resolveLegacyThinkingMode({
+          apiThinkingMode: "default",
+          apiDisableThinking: true,
+        }),
+      }).modes,
+    ).toEqual({
+      translation: "disabled",
+      brief: "disabled",
+      review: "disabled",
+    });
+  });
+
+  it("ignores non-boolean explicit switch values", () => {
+    const resolved = resolveThinkingSettings({
+      explicitSwitches: {
+        translation: "false" as unknown as boolean,
+      },
+      legacyMode: "enabled",
+    });
+    // 非法字符串不得当成显式开启；未显式设置时回退 legacy。
+    expect(resolved.modes).toEqual({
+      translation: "enabled",
+      brief: "enabled",
+      review: "enabled",
+    });
+
+    const noLegacy = resolveThinkingSettings({
+      explicitSwitches: {
+        translation: "true" as unknown as boolean,
+      },
+    });
+    expect(noLegacy.modes.translation).toBe("disabled");
+  });
+});
+
+describe("official OpenAI thinking capability guard", () => {
+  it("recognizes only the official api.openai.com host", () => {
+    expect(isThinkingFieldUnsupported("https://api.openai.com/v1")).toBe(true);
+    expect(isThinkingFieldUnsupported("https://api.openai.com")).toBe(true);
+    expect(isThinkingFieldUnsupported("https://API.OPENAI.COM/v1/")).toBe(true);
+    expect(isThinkingFieldUnsupported("https://api.siliconflow.cn/v1")).toBe(
+      false,
+    );
+    expect(isThinkingFieldUnsupported("https://api.openai.com.evil/v1")).toBe(
+      false,
+    );
+    expect(isThinkingFieldUnsupported("https://openai.azure.com/v1")).toBe(
+      false,
+    );
+    expect(isThinkingFieldUnsupported("not a url")).toBe(false);
+    expect(isThinkingFieldUnsupported(undefined)).toBe(false);
+  });
+
+  const handler = async (call: FetchCall): Promise<Response> => {
+    const body = JSON.parse(String(call.init.body)) as {
+      messages: Array<{ content: string }>;
+    };
+    const system = body.messages[0]?.content ?? "";
+    if (system.includes("bilingual reviewer")) {
+      return completion('{"annotations":[]}');
+    }
+    if (system.includes("reference summary")) {
+      return completion("Summary text.");
+    }
+    return completion('{"items":[{"id":"b1","text":"你好。"}]}');
+  };
+
+  it("omits vendor thinking fields for all three pipelines on the official host", async () => {
+    const { provider, calls } = configuredProvider(handler, {
+      baseUrl: "https://api.openai.com/v1",
+      thinkingByPurpose: {
+        translation: "enabled",
+        brief: "enabled",
+        review: "enabled",
+      },
+      thinkingBudget: 4096,
+    });
+
+    await provider.translate(request([item("b1", "Hello.")]));
+    await provider.summarize({
+      text: "# Workflow\n\nSteps.",
+      sourceLanguage: "en",
+      targetLanguage: "zh-CN",
+    });
+    await provider.review(reviewRequest());
+
+    expect(calls).toHaveLength(3);
+    for (const call of calls) {
+      const body = JSON.parse(String(call.init.body)) as Record<string, unknown>;
+      expect(body).not.toHaveProperty("enable_thinking");
+      expect(body).not.toHaveProperty("thinking_budget");
+    }
+  });
+
+  it("reports default thinking diagnostics for the official host", async () => {
+    const { provider, calls } = configuredProvider(
+      async () =>
+        completion(
+          '{"items":[{"id":"mbs-connection-test","text":"你好，这是一次连接测试。"}]}',
+        ),
+      {
+        baseUrl: "https://api.openai.com/v1",
+        thinkingByPurpose: { translation: "enabled" },
+        thinkingBudget: 1024,
+      },
+    );
+
+    const result = await provider.testConnection("en", "zh-CN");
+    expect(result.thinkingMode).toBe("default");
+    expect(result.thinkingDisabled).toBe(false);
+    expect(result.thinkingBudget).toBeUndefined();
+    const body = JSON.parse(String(calls[0].init.body)) as Record<
+      string,
+      unknown
+    >;
+    expect(body).not.toHaveProperty("enable_thinking");
+    expect(body).not.toHaveProperty("thinking_budget");
+  });
+});
+
+/** 测试捕获的响应诊断信息。 */
+interface CapturedInfo {
+  hasReasoning: boolean;
+  usage?: unknown;
+  thinking: ThinkingDiagnostics;
+}
+
+/** 捕获 onResponse 诊断；按回调实际收到的字段原样记录。 */
+function captureInfos(): {
+  infos: CapturedInfo[];
+  onResponse: (info: CapturedInfo) => void;
+} {
+  const infos: CapturedInfo[] = [];
+  return {
+    infos,
+    onResponse: (info) => {
+      infos.push(info);
+    },
+  };
+}
+
+/** 构造带可选思考元数据的 Chat Completions 响应。 */
+function thinkingCompletion(options: {
+  content: string;
+  reasoningContent?: string;
+  reasoningTokens?: number;
+}): Response {
+  const message: Record<string, unknown> = {
+    role: "assistant",
+    content: options.content,
+  };
+  if (options.reasoningContent !== undefined) {
+    message.reasoning_content = options.reasoningContent;
+  }
+  const body: Record<string, unknown> = { choices: [{ message }] };
+  if (options.reasoningTokens !== undefined) {
+    body.usage = {
+      completion_tokens_details: { reasoning_tokens: options.reasoningTokens },
+    };
+  }
+  return new Response(JSON.stringify(body), {
+    status: 200,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+describe("native reasoning effort", () => {
+  const bodyOf = (call: FetchCall): Record<string, unknown> =>
+    JSON.parse(String(call.init.body)) as Record<string, unknown>;
+
+  const handler = async (call: FetchCall): Promise<Response> => {
+    const body = JSON.parse(String(call.init.body)) as {
+      messages: Array<{ content: string }>;
+    };
+    const system = body.messages[0]?.content ?? "";
+    if (system.includes("bilingual reviewer")) {
+      return completion('{"annotations":[]}');
+    }
+    if (system.includes("reference summary")) {
+      return completion("Summary text.");
+    }
+    return completion('{"items":[{"id":"b1","text":"你好。"}]}');
+  };
+
+  const translationBody = async (
+    config: Partial<OpenAIProviderConfig>,
+  ): Promise<Record<string, unknown>> => {
+    const { provider, calls } = configuredProvider(handler, config);
+    await provider.translate(request([item("b1", "Hello.")]));
+    return bodyOf(calls[0]);
+  };
+
+  it("keeps the effort vocabulary literal and normalized", () => {
+    expect(REASONING_EFFORTS).toEqual([
+      "default",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+    ]);
+    expect(normalizeReasoningEffort("xhigh")).toBe("xhigh");
+    expect(normalizeReasoningEffort(" max ")).toBe("max");
+    expect(normalizeReasoningEffort("high-ish")).toBe("default");
+    expect(normalizeReasoningEffort(3)).toBe("default");
+    expect(normalizeReasoningEffort(undefined)).toBe("default");
+    expect(reasoningEffortRequestField("enabled", "xhigh")).toEqual({
+      reasoning_effort: "xhigh",
+    });
+    expect(reasoningEffortRequestField("enabled", "default")).toEqual({});
+    expect(reasoningEffortRequestField("disabled", "max")).toEqual({});
+    expect(reasoningEffortRequestField("default", "high")).toEqual({});
+  });
+
+  it("omits effort for default/off pipelines instead of sending none", async () => {
+    const configuredDefault = await translationBody({
+      thinking: "default",
+      reasoningEffort: "max",
+    });
+    expect(configuredDefault).not.toHaveProperty("reasoning_effort");
+
+    const off = await translationBody({
+      thinking: "disabled",
+      reasoningEffort: "max",
+      thinkingBudget: 4096,
+    });
+    expect(off).not.toHaveProperty("reasoning_effort");
+    expect(off).toMatchObject({ enable_thinking: false });
+
+    const enabledWithDefaultEffort = await translationBody({
+      thinking: "enabled",
+      reasoningEffort: "default",
+    });
+    expect(enabledWithDefaultEffort).not.toHaveProperty("reasoning_effort");
+    expect(enabledWithDefaultEffort.enable_thinking).toBe(true);
+  });
+
+  it("sends low/medium/high/xhigh/max verbatim without downgrading", async () => {
+    for (const effort of ["low", "medium", "high", "xhigh", "max"] as const) {
+      const body = await translationBody({
+        thinking: "enabled",
+        reasoningEffort: effort,
+      });
+      expect(body.reasoning_effort).toBe(effort);
+      expect(body.enable_thinking).toBe(true);
+    }
+  });
+
+  it("sends effort per purpose for translation, brief and review", async () => {
+    const onProvider = configuredProvider(handler, {
+      thinkingByPurpose: {
+        translation: "enabled",
+        brief: "enabled",
+        review: "enabled",
+      },
+      reasoningEffort: "xhigh",
+    });
+    await onProvider.provider.translate(request([item("b1", "Hello.")]));
+    await onProvider.provider.summarize({
+      text: "# Workflow\n\nSteps.",
+      sourceLanguage: "en",
+      targetLanguage: "zh-CN",
+    });
+    await onProvider.provider.review(reviewRequest());
+    expect(onProvider.calls).toHaveLength(3);
+    for (const call of onProvider.calls) {
+      expect(bodyOf(call).reasoning_effort).toBe("xhigh");
+    }
+
+    const offProvider = configuredProvider(handler, {
+      thinkingByPurpose: {
+        translation: "disabled",
+        brief: "disabled",
+        review: "disabled",
+      },
+      reasoningEffort: "xhigh",
+    });
+    await offProvider.provider.translate(request([item("b1", "Hello.")]));
+    await offProvider.provider.summarize({
+      text: "# Workflow\n\nSteps.",
+      sourceLanguage: "en",
+      targetLanguage: "zh-CN",
+    });
+    await offProvider.provider.review(reviewRequest());
+    expect(offProvider.calls).toHaveLength(3);
+    for (const call of offProvider.calls) {
+      expect(bodyOf(call)).not.toHaveProperty("reasoning_effort");
+    }
+  });
+
+  it("sends a separate effort per purpose without cross-talk", async () => {
+    const { provider, calls } = configuredProvider(handler, {
+      thinkingByPurpose: {
+        translation: "enabled",
+        brief: "enabled",
+        review: "enabled",
+      },
+      thinkingBudget: 4096,
+      reasoningEffortByPurpose: {
+        translation: "low",
+        brief: "xhigh",
+        review: "max",
+      },
+    });
+    await provider.translate(request([item("b1", "Hello.")]));
+    await provider.summarize({
+      text: "# Workflow\n\nSteps.",
+      sourceLanguage: "en",
+      targetLanguage: "zh-CN",
+    });
+    await provider.review(reviewRequest());
+    expect(calls).toHaveLength(3);
+    expect(bodyOf(calls[0]).reasoning_effort).toBe("low");
+    expect(bodyOf(calls[1]).reasoning_effort).toBe("xhigh");
+    expect(bodyOf(calls[2]).reasoning_effort).toBe("max");
+    // 预算不随挡位变化：三个用途都保留同一 thinking_budget。
+    for (const call of calls) {
+      expect(bodyOf(call).thinking_budget).toBe(4096);
+      expect(bodyOf(call).enable_thinking).toBe(true);
+    }
+  });
+
+  it("uses the legacy effort only for purposes without an explicit value", async () => {
+    const { provider, calls } = configuredProvider(handler, {
+      thinkingByPurpose: {
+        translation: "enabled",
+        brief: "enabled",
+        review: "enabled",
+      },
+      reasoningEffort: "high",
+      reasoningEffortByPurpose: { brief: "low" },
+    });
+    await provider.translate(request([item("b1", "Hello.")]));
+    await provider.summarize({
+      text: "# Workflow\n\nSteps.",
+      sourceLanguage: "en",
+      targetLanguage: "zh-CN",
+    });
+    await provider.review(reviewRequest());
+    expect(bodyOf(calls[0]).reasoning_effort).toBe("high");
+    expect(bodyOf(calls[1]).reasoning_effort).toBe("low");
+    expect(bodyOf(calls[2]).reasoning_effort).toBe("high");
+  });
+
+  it("lets an explicit default override the legacy effort", async () => {
+    const { provider, calls } = configuredProvider(handler, {
+      thinkingByPurpose: {
+        translation: "enabled",
+        brief: "enabled",
+        review: "enabled",
+      },
+      thinkingBudget: 4096,
+      reasoningEffort: "high",
+      reasoningEffortByPurpose: { translation: "default" },
+    });
+    await provider.translate(request([item("b1", "Hello.")]));
+    await provider.summarize({
+      text: "# Workflow\n\nSteps.",
+      sourceLanguage: "en",
+      targetLanguage: "zh-CN",
+    });
+    await provider.review(reviewRequest());
+    // 显式 default 表示翻译管线省略 effort，但开启与预算照旧。
+    expect(bodyOf(calls[0])).not.toHaveProperty("reasoning_effort");
+    expect(bodyOf(calls[0]).enable_thinking).toBe(true);
+    expect(bodyOf(calls[0]).thinking_budget).toBe(4096);
+    // 未显式设置的分用途键仍回退旧统一 high。
+    expect(bodyOf(calls[1]).reasoning_effort).toBe("high");
+    expect(bodyOf(calls[2]).reasoning_effort).toBe("high");
+  });
+
+  it("maps invalid explicit effort to default without legacy fallback", async () => {
+    const invalidMap = {
+      translation: "turbo",
+    } as unknown as OpenAIProviderConfig["reasoningEffortByPurpose"];
+    const { provider, calls } = configuredProvider(handler, {
+      thinkingByPurpose: {
+        translation: "enabled",
+        brief: "enabled",
+        review: "enabled",
+      },
+      reasoningEffort: "high",
+      reasoningEffortByPurpose: invalidMap,
+    });
+    await provider.translate(request([item("b1", "Hello.")]));
+    await provider.summarize({
+      text: "# Workflow\n\nSteps.",
+      sourceLanguage: "en",
+      targetLanguage: "zh-CN",
+    });
+    await provider.review(reviewRequest());
+    expect(bodyOf(calls[0])).not.toHaveProperty("reasoning_effort");
+    expect(bodyOf(calls[1]).reasoning_effort).toBe("high");
+    expect(bodyOf(calls[2]).reasoning_effort).toBe("high");
+  });
+
+  it("keeps off pipelines free of effort with a per-purpose map", async () => {
+    const { provider, calls } = configuredProvider(handler, {
+      thinkingByPurpose: {
+        translation: "disabled",
+        brief: "disabled",
+        review: "disabled",
+      },
+      thinkingBudget: 4096,
+      reasoningEffortByPurpose: {
+        translation: "low",
+        brief: "xhigh",
+        review: "max",
+      },
+    });
+    await provider.translate(request([item("b1", "Hello.")]));
+    await provider.summarize({
+      text: "# Workflow\n\nSteps.",
+      sourceLanguage: "en",
+      targetLanguage: "zh-CN",
+    });
+    await provider.review(reviewRequest());
+    for (const call of calls) {
+      const body = bodyOf(call);
+      expect(body).not.toHaveProperty("reasoning_effort");
+      expect(body).not.toHaveProperty("thinking_budget");
+      expect(body.enable_thinking).toBe(false);
+    }
+  });
+
+  it("keeps native effort on the official host while dropping vendor fields", async () => {
+    const { provider, calls } = configuredProvider(handler, {
+      baseUrl: "https://api.openai.com/v1",
+      thinkingByPurpose: {
+        translation: "enabled",
+        brief: "enabled",
+        review: "enabled",
+      },
+      thinkingBudget: 4096,
+      reasoningEffort: "high",
+    });
+    await provider.translate(request([item("b1", "Hello.")]));
+    await provider.summarize({
+      text: "# Workflow\n\nSteps.",
+      sourceLanguage: "en",
+      targetLanguage: "zh-CN",
+    });
+    await provider.review(reviewRequest());
+    for (const call of calls) {
+      const body = bodyOf(call);
+      expect(body.reasoning_effort).toBe("high");
+      expect(body).not.toHaveProperty("enable_thinking");
+      expect(body).not.toHaveProperty("thinking_budget");
+    }
+  });
+
+  it("keeps thinking_budget and native effort independent", async () => {
+    const body = await translationBody({
+      thinking: "enabled",
+      thinkingBudget: 1024,
+      reasoningEffort: "max",
+    });
+    expect(body).toMatchObject({
+      enable_thinking: true,
+      thinking_budget: 1024,
+      reasoning_effort: "max",
+    });
+  });
+});
+
+describe("thinking diagnostics evidence", () => {
+  const itemsJson = '{"items":[{"id":"b1","text":"你好。"}]}';
+
+  it("reports observed with safe lengths and no reasoning text", async () => {
+    const secret = "先拆解语义，再给出译文。";
+    const { infos, onResponse } = captureInfos();
+    const { provider } = configuredProvider(
+      async () =>
+        thinkingCompletion({
+          content: itemsJson,
+          reasoningContent: secret,
+          reasoningTokens: 9,
+        }),
+      { thinking: "enabled", reasoningEffort: "high" },
+      undefined,
+      onResponse,
+    );
+    await provider.translate(request([item("b1", "Hello.")]));
+    expect(infos).toHaveLength(1);
+    const info = infos[0];
+    expect(info.hasReasoning).toBe(true);
+    expect(info.thinking).toMatchObject({
+      purpose: "translation",
+      requestedMode: "enabled",
+      effectiveMode: "enabled",
+      requestedEffort: "high",
+      sentEffort: "high",
+      sentEnableThinking: true,
+      evidence: "observed",
+      reasoningTokens: 9,
+      reasoningChars: secret.length,
+    });
+    expect(JSON.stringify(info)).not.toContain(secret);
+  });
+
+  it("reports unknown when the response has no thinking metadata", async () => {
+    const { infos, onResponse } = captureInfos();
+    const { provider } = configuredProvider(
+      async () => completion(itemsJson),
+      { thinking: "enabled", reasoningEffort: "high" },
+      undefined,
+      onResponse,
+    );
+    await provider.translate(request([item("b1", "Hello.")]));
+    expect(infos[0].hasReasoning).toBe(false);
+    expect(infos[0].thinking).toMatchObject({
+      evidence: "unknown",
+      sentEffort: "high",
+      sentEnableThinking: true,
+    });
+    expect(infos[0].thinking).not.toHaveProperty("reasoningTokens");
+    expect(infos[0].thinking).not.toHaveProperty("reasoningChars");
+  });
+
+  it("reports not-observed for explicit empty reasoning or zero tokens", async () => {
+    const emptyReasoning = captureInfos();
+    const emptyProvider = configuredProvider(
+      async () =>
+        thinkingCompletion({ content: itemsJson, reasoningContent: "" }),
+      { thinking: "enabled" },
+      undefined,
+      emptyReasoning.onResponse,
+    );
+    await emptyProvider.provider.translate(request([item("b1", "Hello.")]));
+    expect(emptyReasoning.infos[0].thinking).toMatchObject({
+      evidence: "not-observed",
+      reasoningChars: 0,
+    });
+
+    const zeroTokens = captureInfos();
+    const zeroProvider = configuredProvider(
+      async () =>
+        thinkingCompletion({ content: itemsJson, reasoningTokens: 0 }),
+      { thinking: "enabled" },
+      undefined,
+      zeroTokens.onResponse,
+    );
+    await zeroProvider.provider.translate(request([item("b1", "Hello.")]));
+    expect(zeroTokens.infos[0].thinking).toMatchObject({
+      evidence: "not-observed",
+      reasoningTokens: 0,
+    });
+  });
+
+  it("ignores non-finite and negative token counts", async () => {
+    for (const invalid of [
+      -5,
+      0.5,
+      Number.POSITIVE_INFINITY,
+      Number.MAX_SAFE_INTEGER + 1,
+    ]) {
+      const { infos, onResponse } = captureInfos();
+      const { provider } = configuredProvider(
+        async () =>
+          thinkingCompletion({ content: itemsJson, reasoningTokens: invalid }),
+        { thinking: "enabled" },
+        undefined,
+        onResponse,
+      );
+      await provider.translate(request([item("b1", "Hello.")]));
+      expect(infos[0].thinking.evidence).toBe("unknown");
+      expect(infos[0].thinking).not.toHaveProperty("reasoningTokens");
+    }
+  });
+
+  it("reports disabled pipelines without sent effort or budget", async () => {
+    const { infos, onResponse } = captureInfos();
+    const { provider, calls } = configuredProvider(
+      async () => completion(itemsJson),
+      { thinking: "disabled", thinkingBudget: 4096, reasoningEffort: "max" },
+      undefined,
+      onResponse,
+    );
+    await provider.translate(request([item("b1", "Hello.")]));
+    expect(infos[0].thinking).toMatchObject({
+      requestedMode: "disabled",
+      effectiveMode: "disabled",
+      requestedEffort: "max",
+      sentEnableThinking: false,
+      evidence: "unknown",
+    });
+    expect(infos[0].thinking).not.toHaveProperty("sentEffort");
+    expect(infos[0].thinking).not.toHaveProperty("sentBudget");
+    const body = JSON.parse(String(calls[0].init.body)) as Record<
+      string,
+      unknown
+    >;
+    expect(body).not.toHaveProperty("reasoning_effort");
+    expect(body).not.toHaveProperty("thinking_budget");
+  });
+
+  it("reports the review purpose with official-host guards", async () => {
+    const { infos, onResponse } = captureInfos();
+    const { provider } = configuredProvider(
+      async () => completion('{"annotations":[]}'),
+      {
+        baseUrl: "https://api.openai.com/v1",
+        thinkingByPurpose: { review: "enabled" },
+        thinkingBudget: 2048,
+        reasoningEffort: "xhigh",
+      },
+      undefined,
+      onResponse,
+    );
+    await provider.review(reviewRequest());
+    expect(infos[0].thinking).toMatchObject({
+      purpose: "review",
+      requestedMode: "enabled",
+      effectiveMode: "default",
+      requestedEffort: "xhigh",
+      sentEffort: "xhigh",
+      evidence: "unknown",
+    });
+    expect(infos[0].thinking).not.toHaveProperty("sentEnableThinking");
+    expect(infos[0].thinking).not.toHaveProperty("sentBudget");
+  });
+
+  it("reports requested and sent effort per purpose", async () => {
+    const { infos, onResponse } = captureInfos();
+    const { provider } = configuredProvider(
+      async (call) => {
+        const body = JSON.parse(String(call.init.body)) as {
+          messages: Array<{ content: string }>;
+        };
+        const system = body.messages[0]?.content ?? "";
+        if (system.includes("bilingual reviewer")) {
+          return completion('{"annotations":[]}');
+        }
+        if (system.includes("reference summary")) {
+          return completion("Summary text.");
+        }
+        return completion(itemsJson);
+      },
+      {
+        thinkingByPurpose: {
+          translation: "enabled",
+          brief: "enabled",
+          review: "enabled",
+        },
+        thinkingBudget: 4096,
+        reasoningEffortByPurpose: {
+          translation: "low",
+          brief: "xhigh",
+          review: "max",
+        },
+      },
+      undefined,
+      onResponse,
+    );
+    await provider.translate(request([item("b1", "Hello.")]));
+    await provider.summarize({
+      text: "# Workflow\n\nSteps.",
+      sourceLanguage: "en",
+      targetLanguage: "zh-CN",
+    });
+    await provider.review(reviewRequest());
+    expect(infos.map((info) => info.thinking.requestedEffort)).toEqual([
+      "low",
+      "xhigh",
+      "max",
+    ]);
+    expect(infos.map((info) => info.thinking.sentEffort)).toEqual([
+      "low",
+      "xhigh",
+      "max",
+    ]);
+    for (const info of infos) {
+      expect(info.thinking.sentBudget).toBe(4096);
+    }
+  });
+
+  it("keeps translating when the onResponse callback throws", async () => {
+    const { provider } = configuredProvider(
+      async () => completion(itemsJson),
+      { thinking: "enabled" },
+      undefined,
+      () => {
+        throw new Error("diagnostics callback boom");
+      },
+    );
+    await expect(
+      provider.translate(request([item("b1", "Hello.")])),
+    ).resolves.toHaveLength(1);
+  });
+});
+
+describe("verifyThinking", () => {
+  const probeResponse = (options: {
+    reasoningContent?: string;
+    reasoningTokens?: number;
+  } = {}): Response => {
+    const message: Record<string, unknown> = {
+      role: "assistant",
+      content: "OK",
+    };
+    if (options.reasoningContent !== undefined) {
+      message.reasoning_content = options.reasoningContent;
+    }
+    const body: Record<string, unknown> = { choices: [{ message }] };
+    if (options.reasoningTokens !== undefined) {
+      body.usage = {
+        completion_tokens_details: {
+          reasoning_tokens: options.reasoningTokens,
+        },
+      };
+    }
+    return new Response(JSON.stringify(body), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+
+  it("probes with a fixed short prompt and reports observed evidence", async () => {
+    const { provider, calls } = configuredProvider(
+      async () =>
+        probeResponse({
+          reasoningContent: "先思考再回答。",
+          reasoningTokens: 8,
+        }),
+      { thinking: "enabled", reasoningEffort: "xhigh" },
+    );
+    const result = await provider.verifyThinking("brief");
+    expect(calls).toHaveLength(1);
+    const body = JSON.parse(String(calls[0].init.body)) as {
+      messages: Array<{ role: string; content: string }>;
+      reasoning_effort?: string;
+      enable_thinking?: boolean;
+    } & Record<string, unknown>;
+    expect(body.messages).toHaveLength(1);
+    expect(body.messages[0].role).toBe("user");
+    expect(body.messages[0].content).toBe(
+      "Reply with exactly OK and no other final-answer text.",
+    );
+    // 不给所有模型强加 max_tokens：部分官方模型不支持该字段。
+    expect(body).not.toHaveProperty("max_tokens");
+    expect(body.reasoning_effort).toBe("xhigh");
+    expect(body.enable_thinking).toBe(true);
+    // 固定短提示：不携带文档、术语或待翻译块，也不写缓存。
+    expect(body).not.toHaveProperty("items");
+    expect(body).not.toHaveProperty("glossary");
+    expect(body).not.toHaveProperty("summary");
+    expect(result.model).toBe("test-model");
+    expect(result.endpoint).toBe(
+      "https://api.example.com/v1/chat/completions",
+    );
+    expect(result.latencyMs).toBeGreaterThanOrEqual(0);
+    expect(result.diagnostics).toMatchObject({
+      purpose: "brief",
+      requestedMode: "enabled",
+      effectiveMode: "enabled",
+      requestedEffort: "xhigh",
+      sentEffort: "xhigh",
+      sentEnableThinking: true,
+      evidence: "observed",
+      reasoningTokens: 8,
+      reasoningChars: "先思考再回答。".length,
+    });
+  });
+
+  it("reports unknown without response metadata", async () => {
+    const { provider } = configuredProvider(
+      async () => probeResponse(),
+      { thinking: "enabled", reasoningEffort: "max" },
+    );
+    const result = await provider.verifyThinking("translation");
+    expect(result.diagnostics).toMatchObject({
+      purpose: "translation",
+      requestedEffort: "max",
+      sentEffort: "max",
+      evidence: "unknown",
+    });
+  });
+
+  it("omits effort and budget when the probed pipeline is off", async () => {
+    const { provider, calls } = configuredProvider(
+      async () => probeResponse({ reasoningTokens: 0 }),
+      {
+        thinkingByPurpose: { review: "disabled" },
+        thinkingBudget: 4096,
+        reasoningEffort: "max",
+      },
+    );
+    const result = await provider.verifyThinking("review");
+    const body = JSON.parse(String(calls[0].init.body)) as Record<
+      string,
+      unknown
+    >;
+    expect(body).not.toHaveProperty("reasoning_effort");
+    expect(body).not.toHaveProperty("thinking_budget");
+    expect(body.enable_thinking).toBe(false);
+    expect(result.diagnostics).toMatchObject({
+      requestedMode: "disabled",
+      effectiveMode: "disabled",
+      requestedEffort: "max",
+      sentEnableThinking: false,
+      evidence: "not-observed",
+    });
+    expect(result.diagnostics).not.toHaveProperty("sentEffort");
+  });
+
+  it("keeps native effort on the official host", async () => {
+    const { provider, calls } = configuredProvider(
+      async () => probeResponse({ reasoningTokens: 3 }),
+      {
+        baseUrl: "https://api.openai.com/v1",
+        thinkingByPurpose: { brief: "enabled" },
+        reasoningEffort: "high",
+        thinkingBudget: 1024,
+      },
+    );
+    const result = await provider.verifyThinking("brief");
+    const body = JSON.parse(String(calls[0].init.body)) as Record<
+      string,
+      unknown
+    >;
+    expect(body.reasoning_effort).toBe("high");
+    expect(body).not.toHaveProperty("enable_thinking");
+    expect(body).not.toHaveProperty("thinking_budget");
+    expect(result.diagnostics).toMatchObject({
+      requestedMode: "enabled",
+      effectiveMode: "default",
+      sentEffort: "high",
+      evidence: "observed",
+    });
+  });
+
+  it("probes the requested purpose's effort from the per-purpose map", async () => {
+    const { provider, calls } = configuredProvider(
+      async () => probeResponse({ reasoningTokens: 2 }),
+      {
+        thinkingByPurpose: { brief: "enabled", review: "enabled" },
+        thinkingBudget: 4096,
+        reasoningEffortByPurpose: { brief: "xhigh", review: "max" },
+      },
+    );
+    const brief = await provider.verifyThinking("brief");
+    const review = await provider.verifyThinking("review");
+    expect(calls).toHaveLength(2);
+    const briefBody = JSON.parse(String(calls[0].init.body)) as Record<
+      string,
+      unknown
+    >;
+    const reviewBody = JSON.parse(String(calls[1].init.body)) as Record<
+      string,
+      unknown
+    >;
+    expect(briefBody.reasoning_effort).toBe("xhigh");
+    expect(reviewBody.reasoning_effort).toBe("max");
+    expect(brief.diagnostics).toMatchObject({
+      purpose: "brief",
+      requestedEffort: "xhigh",
+      sentEffort: "xhigh",
+      sentBudget: 4096,
+      evidence: "observed",
+    });
+    expect(review.diagnostics).toMatchObject({
+      purpose: "review",
+      requestedEffort: "max",
+      sentEffort: "max",
+      sentBudget: 4096,
+      evidence: "observed",
+    });
+  });
+
+  it("rejects before sending when already cancelled", async () => {
+    const { provider, calls } = configuredProvider(async () =>
+      probeResponse({ reasoningTokens: 1 }),
+    );
+    const controller = new AbortController();
+    controller.abort();
+    await expect(
+      provider.verifyThinking("translation", controller.signal),
+    ).rejects.toThrow(/已取消/);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("respects the configured timeout instead of the 30s test cap", async () => {
+    vi.useFakeTimers();
+    try {
+      const { provider } = configuredProvider(
+        async (call) =>
+          new Promise<Response>((_, reject) => {
+            call.init.signal?.addEventListener("abort", () =>
+              reject(new DOMException("Aborted", "AbortError")),
+            );
+          }),
+        { timeoutMs: 60_000 },
+      );
+      const pending = provider.verifyThinking("translation");
+      let settled = false;
+      const tracked = pending.then(
+        () => {
+          settled = true;
+        },
+        () => {
+          settled = true;
+        },
+      );
+      // 30 秒（旧 testConnection 上限）时不得因超时失败。
+      await vi.advanceTimersByTimeAsync(30_000);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(settled).toBe(false);
+      // 配置的 60 秒上限到达后才超时。
+      await vi.advanceTimersByTimeAsync(30_001);
+      await expect(pending).rejects.toThrow(/超时/);
+      await tracked;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("redacts the api key from returned model and endpoint", async () => {
+    const key = "verify-secret-token-9f8e7d";
+    const { provider } = configuredProvider(
+      async () => probeResponse({ reasoningTokens: 1 }),
+      {
+        apiKey: key,
+        model: "model-" + key,
+        baseUrl: "https://api.example.com/" + key + "/v1",
+      },
+    );
+    const result = await provider.verifyThinking("translation");
+    expect(result.model).not.toContain(key);
+    expect(result.endpoint).not.toContain(key);
+    expect(result.endpoint).toContain("/chat/completions");
   });
 });

@@ -15,12 +15,59 @@
  */
 import type { BlockKind } from "../markdown/types";
 import type { SummaryLocks } from "./summaryLocks";
+import type { ReasoningEffort, ThinkingPurpose } from "./thinkingSettings";
+
+// 允许调用方统一从 types 取思考诊断相关类型（effort-command 的日志 formatter 即如此使用）。
+export type { ReasoningEffort, ThinkingPurpose } from "./thinkingSettings";
 import { tError } from "../i18n/errors";
 
 // ---- 请求与结果数据类型 ----
 
 /** 模型思考模式：default 省略 enable_thinking，enabled/disabled 显式请求。 */
 export type ThinkingMode = "default" | "enabled" | "disabled";
+
+/**
+ * 单次请求的思考诊断：记录请求意图、实际发送字段与响应证据。
+ * 纯数据；只保留 token 数与字符长度，绝不包含思考正文。
+ */
+export interface ThinkingDiagnostics {
+  /** 请求管线：翻译/文档简报/审校。 */
+  purpose: ThinkingPurpose;
+  /** 配置请求的模式（不受官方主机 vendor 字段 guard 影响）。 */
+  requestedMode: ThinkingMode;
+  /** 实际生效的模式（官方 api.openai.com 仅把 vendor 字段降为 default）。 */
+  effectiveMode: ThinkingMode;
+  /** 配置请求的原生 effort 挡位；default 表示不发送。 */
+  requestedEffort: ReasoningEffort;
+  /** 实际随请求发送的 reasoning_effort；未发送时省略。 */
+  sentEffort?: string;
+  /** 实际发送的 enable_thinking；未发送时省略。 */
+  sentEnableThinking?: boolean;
+  /** 实际发送的 thinking_budget；未发送时省略。 */
+  sentBudget?: number;
+  /**
+   * 响应思考证据：observed=确有思考内容或正推理 token；
+   * not-observed=响应显式给出空思考/0 token（不代表服务端确认关闭）；
+   * unknown=缺少可判定元数据（HTTP 200 与配置开关都不是开启证明）。
+   */
+  evidence: "observed" | "not-observed" | "unknown";
+  /** 响应中的推理 token 数；仅在安全非负整数（Number.isSafeInteger）时提供。 */
+  reasoningTokens?: number;
+  /** 响应思考内容的字符长度（只记长度，不记正文）；仅在字段存在时提供。 */
+  reasoningChars?: number;
+}
+
+/** 思考验证结果；model 与 endpoint 已由 Provider 用当前密钥脱敏。 */
+export interface ThinkingVerificationResult {
+  /** 实际请求使用的模型名；已脱敏。 */
+  model: string;
+  /** 最终请求地址；已脱敏。 */
+  endpoint: string;
+  /** 从发起请求到拿到响应的耗时。 */
+  latencyMs: number;
+  /** 本次探测的思考诊断；缺少元数据时 evidence=unknown。 */
+  diagnostics: ThinkingDiagnostics;
+}
 
 /** 稳定翻译参考的角色：旧译文或回译前的原文。 */
 export type TranslationReferenceRole = "previous-target" | "previous-source";
@@ -357,6 +404,8 @@ export interface ConnectionTestResult {
   thinkingDisabled: boolean;
   /** 本次测试实际使用的思考模式配置。 */
   thinkingMode: ThinkingMode;
+  /** 本次测试实际发送的思考预算；未发送（关闭或未配置强度）时省略。 */
+  thinkingBudget?: number;
 }
 
 /** 进度回调：completed 为已交付块数，total 为本次请求总块数；回调不应抛错。 */
@@ -426,6 +475,14 @@ export interface TranslationProvider {
     targetLanguage: string,
     signal?: AbortSignal,
   ): Promise<ConnectionTestResult>;
+  /**
+   * 可选能力：直接探测指定管线的思考是否真正开启（固定短提示，不读文档、不写缓存）。
+   * 缺少响应元数据时 diagnostics.evidence 为 unknown，不得据此认定已开启或已关闭。
+   */
+  verifyThinking?(
+    purpose: ThinkingPurpose,
+    signal?: AbortSignal,
+  ): Promise<ThinkingVerificationResult>;
 }
 
 // ---- 共享工具 ----

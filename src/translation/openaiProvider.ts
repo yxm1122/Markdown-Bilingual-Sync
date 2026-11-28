@@ -26,6 +26,20 @@ import {
 } from "./batching";
 import type { RequestLimiter } from "./concurrency";
 import {
+  isThinkingFieldUnsupported,
+  normalizeReasoningEffort,
+  normalizeThinkingBudget,
+  reasoningEffortRequestField,
+  resolveReasoningEfforts,
+  thinkingRequestFields,
+  type ReasoningEffort,
+  type ThinkingPurpose,
+} from "./thinkingSettings";
+import {
+  buildThinkingDiagnostics,
+  inspectResponseMetadata,
+} from "./reasoningDiagnostics";
+import {
   parseRetryAfterMs,
   resolveRetryDelayMs,
   waitForRetry,
@@ -47,7 +61,9 @@ import {
   type ReviewRequest,
   type SummaryRequest,
   type SummaryResult,
+  type ThinkingDiagnostics,
   type ThinkingMode,
+  type ThinkingVerificationResult,
   type TranslationResultItem,
 } from "./types";
 import {
@@ -93,10 +109,27 @@ export interface OpenAIProviderConfig {
   tokenBudget?: number;
   /** 单请求超时毫秒数（会被裁剪到 1_000..600_000）。 */
   timeoutMs: number;
-  /** 显式思考模式；优先于旧的 disableThinking。 */
+  /** 旧全局思考模式；新配置下仅作为 eval/兼容回退。 */
   thinking?: ThinkingMode;
   /** 旧兼容字段：为 true 时等价于 thinking="disabled"。 */
   disableThinking?: boolean;
+  /**
+   * 三个请求管线各自的思考模式；显式设置时优先于旧全局配置。
+   * 缺省时按用途回退 thinking/disableThinking，管线之间互不复用。
+   */
+  thinkingByPurpose?: Partial<Record<ThinkingPurpose, ThinkingMode>>;
+  /** 思考预算（thinking_budget）；仅在思考开启时发送，会被裁剪到 128..32768。 */
+  thinkingBudget?: number;
+  /**
+   * 原生思考努力挡位（顶层 flat reasoning_effort）；default 表示不发送。
+   * 与 thinkingBudget 完全独立：不互相映射，也不会被静默降档。
+   */
+  reasoningEffort?: ReasoningEffort;
+  /**
+   * 三个请求管线各自的原生 effort；显式设置时优先于旧全局 reasoningEffort。
+   * 缺省/未设置的键按用途回退 reasoningEffort，管线之间互不复用。
+   */
+  reasoningEffortByPurpose?: Partial<Record<ThinkingPurpose, ReasoningEffort>>;
 }
 
 /** 一次自动重试的触发原因；只用于诊断，不改变请求行为。 */
@@ -140,12 +173,14 @@ export interface OpenAIProviderOptions {
   /** 全局请求并发限制器；缺省时批次串行执行。 */
   limiter?: RequestLimiter;
   /**
-   * 每次成功响应后的诊断回调（评估工具使用）；不会影响翻译结果。
-   * `hasReasoning` 表示响应里出现 reasoning 内容或 reasoning token。
+   * 每次成功响应后的诊断回调（评估工具/验证命令使用）；不会影响翻译结果。
+   * `hasReasoning` 保留兼容，等价于 `thinking.evidence === "observed"`。
+   * `thinking` 总是提供；缺少响应元数据时 evidence 为 unknown。
    */
   onResponse?: (info: {
     hasReasoning: boolean;
     usage?: unknown;
+    thinking: ThinkingDiagnostics;
   }) => void;
   /** 重试的 fetch 真正发起后的诊断回调；退避/排队期间取消不计数，异常不影响翻译结果。 */
   onRetry?: (info: OpenAIRetryInfo) => void;
@@ -494,7 +529,7 @@ function clampInteger(
   return Math.min(maximum, Math.max(minimum, Math.trunc(numeric)));
 }
 
-/** 解析思考模式：显式 thinking 优先，其次兼容旧的 disableThinking。 */
+/** 解析旧全局思考模式：显式 thinking 优先，其次兼容旧的 disableThinking。 */
 export function resolveThinkingMode(
   config: Pick<OpenAIProviderConfig, "thinking" | "disableThinking">,
 ): ThinkingMode {
@@ -505,12 +540,106 @@ export function resolveThinkingMode(
   return config.disableThinking === true ? "disabled" : "default";
 }
 
-/** 只包含需要发送的 enable_thinking 字段；default 时返回空对象。 */
-function thinkingField(config: OpenAIProviderConfig): {
+/**
+ * 解析某个请求管线"配置请求"的思考模式：不做官方主机 vendor 字段降级。
+ * 用于判定是否发送原生 effort，以及诊断里的 requestedMode。纯函数。
+ */
+export function resolvePurposeRequestedMode(
+  config: Pick<
+    OpenAIProviderConfig,
+    "thinking" | "disableThinking" | "thinkingByPurpose"
+  >,
+  purpose: ThinkingPurpose,
+): ThinkingMode {
+  const purposeMode = config.thinkingByPurpose?.[purpose];
+  if (
+    purposeMode === "enabled" ||
+    purposeMode === "disabled" ||
+    purposeMode === "default"
+  ) {
+    return purposeMode;
+  }
+  return resolveThinkingMode(config);
+}
+
+/**
+ * 解析某个请求管线的思考模式：管线显式值优先，未设置时才回退旧全局配置。
+ * 三个管线互不复用彼此的模式，保证翻译/文档简报生成/审校完全隔离。
+ * 官方主机只把 vendor 字段降为 default；原生 effort 见 reasoningEffortField。
+ */
+export function resolvePurposeThinkingMode(
+  config: Pick<
+    OpenAIProviderConfig,
+    "baseUrl" | "thinking" | "disableThinking" | "thinkingByPurpose"
+  >,
+  purpose: ThinkingPurpose,
+): ThinkingMode {
+  if (isThinkingFieldUnsupported(config.baseUrl)) {
+    return "default";
+  }
+  return resolvePurposeRequestedMode(config, purpose);
+}
+
+/**
+ * 解析某个请求管线的原生 effort：分用途显式值（含 default）优先，
+ * 未显式设置才回退旧统一 reasoningEffort；非法显式值归 default。
+ * 请求体构造与 onResponse/诊断共用同一解析，保证发送值与诊断一致。纯函数。
+ */
+export function resolvePurposeReasoningEffort(
+  config: Pick<
+    OpenAIProviderConfig,
+    "reasoningEffort" | "reasoningEffortByPurpose"
+  >,
+  purpose: ThinkingPurpose,
+): ReasoningEffort {
+  return resolveReasoningEfforts({
+    explicitByPurpose: config.reasoningEffortByPurpose,
+    legacyEffort: config.reasoningEffort,
+  })[purpose];
+}
+
+/** 只包含需要发送的思考字段；default 时返回空对象，disabled 永不携带预算。 */
+function thinkingField(
+  config: OpenAIProviderConfig,
+  purpose: ThinkingPurpose,
+): { enable_thinking?: boolean; thinking_budget?: number } {
+  // 与 purpose 解析共用同一能力 guard，避免该主机的任何请求携带 vendor 字段。
+  if (isThinkingFieldUnsupported(config.baseUrl)) {
+    return {};
+  }
+  return thinkingRequestFields(
+    resolvePurposeThinkingMode(config, purpose),
+    config.thinkingBudget,
+  );
+}
+
+/**
+ * 原生 effort 字段：按"配置请求"的模式判定，官方主机不屏蔽原生字段。
+ * 关闭/默认管线不发送 effort，也不发送 "none"。纯函数。
+ */
+function reasoningEffortField(
+  config: OpenAIProviderConfig,
+  purpose: ThinkingPurpose,
+): { reasoning_effort?: string } {
+  return reasoningEffortRequestField(
+    resolvePurposeRequestedMode(config, purpose),
+    resolvePurposeReasoningEffort(config, purpose),
+  );
+}
+
+/** 本次请求实际发送的思考字段（vendor 字段 + 原生 effort）；请求体与诊断共用。 */
+function sentThinkingFields(
+  config: OpenAIProviderConfig,
+  purpose: ThinkingPurpose,
+): {
   enable_thinking?: boolean;
+  thinking_budget?: number;
+  reasoning_effort?: string;
 } {
-  const thinking = resolveThinkingMode(config);
-  return thinking === "default" ? {} : { enable_thinking: thinking === "enabled" };
+  return {
+    ...thinkingField(config, purpose),
+    ...reasoningEffortField(config, purpose),
+  };
 }
 
 /**
@@ -544,6 +673,10 @@ function normalizeConfig(config: OpenAIProviderConfig): OpenAIProviderConfig {
     throw new Error(tError("translation.baseUrlTooLong"));
   }
 
+  const normalizedThinkingBudget = normalizeThinkingBudget(
+    config.thinkingBudget,
+  );
+
   return {
     baseUrl,
     model,
@@ -568,6 +701,16 @@ function normalizeConfig(config: OpenAIProviderConfig): OpenAIProviderConfig {
     ),
     thinking: resolveThinkingMode(config),
     disableThinking: resolveThinkingMode(config) === "disabled",
+    ...(config.thinkingByPurpose
+      ? { thinkingByPurpose: config.thinkingByPurpose }
+      : {}),
+    ...(normalizedThinkingBudget === undefined
+      ? {}
+      : { thinkingBudget: normalizedThinkingBudget }),
+    reasoningEffort: normalizeReasoningEffort(config.reasoningEffort),
+    ...(config.reasoningEffortByPurpose
+      ? { reasoningEffortByPurpose: config.reasoningEffortByPurpose }
+      : {}),
   };
 }
 
@@ -754,47 +897,8 @@ function createHttpError(
 
 // ---- 响应解析与结果防护 ----
 
-/** 判断响应是否真的包含 reasoning 内容/推理 token；仅供诊断回调使用。 */
-function inspectResponseMeta(body: string): {
-  hasReasoning: boolean;
-  usage?: unknown;
-} {
-  try {
-    const parsed: unknown = JSON.parse(body);
-    if (!isRecord(parsed)) {
-      return { hasReasoning: false };
-    }
-    const choices = parsed.choices;
-    const first = Array.isArray(choices) ? choices[0] : undefined;
-    const message =
-      isRecord(first) && isRecord(first.message) ? first.message : undefined;
-    const reasoningText =
-      (message && typeof message.reasoning_content === "string"
-        ? message.reasoning_content
-        : "") ||
-      (message && typeof message.reasoning === "string"
-        ? message.reasoning
-        : "") ||
-      (isRecord(first) && typeof first.reasoning_content === "string"
-        ? first.reasoning_content
-        : "");
-    const usage = isRecord(parsed.usage) ? parsed.usage : undefined;
-    const details =
-      usage && isRecord(usage.completion_tokens_details)
-        ? usage.completion_tokens_details
-        : undefined;
-    const reasoningTokens =
-      details && typeof details.reasoning_tokens === "number"
-        ? details.reasoning_tokens
-        : 0;
-    return {
-      hasReasoning: Boolean(reasoningText.trim()) || reasoningTokens > 0,
-      ...(usage ? { usage } : {}),
-    };
-  } catch {
-    return { hasReasoning: false };
-  }
-}
+// 响应思考证据的解析已移到 reasoningDiagnostics.ts：纯函数、可单独测试，
+// 只输出 token 数与字符长度，绝不复制思考正文。
 
 /**
  * 从 Chat Completions 响应中取出助手文本。
@@ -1552,7 +1656,7 @@ function buildRequestBody(
   return JSON.stringify({
     model: config.model,
     stream: false,
-    ...thinkingField(config),
+    ...sentThinkingFields(config, "translation"),
     messages: [
       {
         role: "system",
@@ -1625,16 +1729,36 @@ export class OpenAITranslationProvider implements TranslationProvider {
     this.onRetry = options.onRetry;
   }
 
-  /** 通知响应诊断；回调异常不能影响翻译。 */
-  private notifyResponse(body: string): void {
-    if (!this.onResponse) {
-      return;
+  /**
+   * 解析本次响应的思考证据并通知诊断；回调异常不能影响请求。
+   * @returns 本次响应的思考诊断，供验证命令直接复用（不重复解析响应）。
+   */
+  private notifyResponse(
+    body: string,
+    purpose: ThinkingPurpose,
+    config: OpenAIProviderConfig,
+  ): ThinkingDiagnostics {
+    const meta = inspectResponseMetadata(body);
+    const diagnostics = buildThinkingDiagnostics({
+      purpose,
+      requestedMode: resolvePurposeRequestedMode(config, purpose),
+      effectiveMode: resolvePurposeThinkingMode(config, purpose),
+      requestedEffort: resolvePurposeReasoningEffort(config, purpose),
+      sent: sentThinkingFields(config, purpose),
+      observation: meta.observation,
+    });
+    if (this.onResponse) {
+      try {
+        this.onResponse({
+          hasReasoning: meta.hasReasoning,
+          ...(meta.usage === undefined ? {} : { usage: meta.usage }),
+          thinking: diagnostics,
+        });
+      } catch {
+        /* 诊断不应中断请求 */
+      }
     }
-    try {
-      this.onResponse(inspectResponseMeta(body));
-    } catch {
-      /* 诊断不应中断翻译 */
-    }
+    return diagnostics;
   }
 
   /** 通知重试诊断；回调异常不能影响翻译。 */
@@ -1760,12 +1884,48 @@ export class OpenAITranslationProvider implements TranslationProvider {
 
   /**
    * 调用 Chat Completions 并返回助手文本；审校等非翻译请求共用限流/超时/脱敏。
+   * 原始响应体由 postChatRaw 发送并返回，这里只补思考诊断与内容解析。
+   */
+  private async postChatContent(
+    endpoint: string,
+    config: OpenAIProviderConfig,
+    body: string,
+    signal: AbortSignal | undefined,
+    purpose: ThinkingPurpose,
+    pendingRetry?: OpenAIRetryInfo,
+    notifyRetry?: (info: OpenAIRetryInfo) => void,
+  ): Promise<string> {
+    const responseText = await this.postChatRaw(
+      endpoint,
+      config,
+      body,
+      signal,
+      pendingRetry,
+      notifyRetry,
+    );
+    this.notifyResponse(responseText, purpose, config);
+    const content = extractAssistantContent(responseText).trim();
+    if (!content) {
+      // 空助手内容属于可纠错的结构问题：审校可带严格提示重试一次。
+      throw new ProviderRequestError(
+        tError("translation.reviewEmpty"),
+        false,
+        true,
+        undefined,
+        "empty assistant content",
+      );
+    }
+    return content;
+  }
+
+  /**
+   * 发送一次 Chat Completions 请求并返回原始响应体；不做内容解析、不写缓存。
    *
    * 超时口径：先排队取得全局槽位，拿到槽位并复查 signal 后才创建 timeout；
    * 槽位覆盖 fetch+response.text，排队期间取消不会创建定时器或发送请求。
    * pendingRetry 只在 fetch 实际发起后上报一次（排队/退避期间取消不计数）。
    */
-  private async postChatContent(
+  private async postChatRaw(
     endpoint: string,
     config: OpenAIProviderConfig,
     body: string,
@@ -1818,19 +1978,7 @@ export class OpenAITranslationProvider implements TranslationProvider {
       if (!ok) {
         throw createHttpError(status, responseText, config.apiKey, retryAfter);
       }
-      this.notifyResponse(responseText);
-      const content = extractAssistantContent(responseText).trim();
-      if (!content) {
-        // 空助手内容属于可纠错的结构问题：审校可带严格提示重试一次。
-        throw new ProviderRequestError(
-          tError("translation.reviewEmpty"),
-          false,
-          true,
-          undefined,
-          "empty assistant content",
-        );
-      }
-      return content;
+      return responseText;
     } catch (error) {
       if (signal?.aborted) {
         throw new Error(tError("common.translationCancelled"));
@@ -1899,7 +2047,7 @@ export class OpenAITranslationProvider implements TranslationProvider {
       const body = JSON.stringify({
         model: config.model,
         stream: false,
-        ...thinkingField(config),
+        ...sentThinkingFields(config, "review"),
         messages: [
           { role: "system", content: systemPrompt },
           {
@@ -1926,6 +2074,7 @@ export class OpenAITranslationProvider implements TranslationProvider {
           config,
           body,
           signal,
+          "review",
           retryInfo,
           (info) => this.notifyRequestRetry(request, info),
         );
@@ -1969,7 +2118,7 @@ export class OpenAITranslationProvider implements TranslationProvider {
     const body = JSON.stringify({
       model: config.model,
       stream: false,
-      ...thinkingField(config),
+      ...sentThinkingFields(config, "brief"),
       messages: [
         {
           role: "system",
@@ -2043,7 +2192,7 @@ export class OpenAITranslationProvider implements TranslationProvider {
       if (!ok) {
         throw createHttpError(status, responseText, config.apiKey, retryAfter);
       }
-      this.notifyResponse(responseText);
+      this.notifyResponse(responseText, "brief", config);
       const content = extractAssistantContent(responseText).trim();
       if (!content) {
         throw new ProviderRequestError(
@@ -2146,13 +2295,71 @@ export class OpenAITranslationProvider implements TranslationProvider {
       );
     }
 
+    // 连接测试验证的是翻译请求，因此按 translation 管线取思考模式。
+    const translationThinking = resolvePurposeThinkingMode(
+      config,
+      "translation",
+    );
+    const effectiveThinkingBudget =
+      translationThinking === "enabled"
+        ? normalizeThinkingBudget(config.thinkingBudget)
+        : undefined;
     return {
       model: config.model,
       endpoint,
       latencyMs: Date.now() - started,
       sample: sample.slice(0, 160),
-      thinkingDisabled: resolveThinkingMode(config) === "disabled",
-      thinkingMode: resolveThinkingMode(config),
+      thinkingDisabled: translationThinking === "disabled",
+      thinkingMode: translationThinking,
+      ...(effectiveThinkingBudget === undefined
+        ? {}
+        : { thinkingBudget: effectiveThinkingBudget }),
+    };
+  }
+
+  /**
+   * 直接探测指定管线的思考是否真正开启：固定短提示、不读文档、不写缓存。
+   *
+   * 只发送一条最小 Chat Completions 请求，再按响应元数据判定证据：
+   * 缺少 reasoning 内容/推理 token 时为 unknown，调用方不得据此认定已开启或已关闭。
+   * 原生 effort 与 vendor 思考字段都按该管线配置发送，官方主机只省略 vendor 字段。
+   * 超时沿用配置的 apiTimeoutMs（不套用 testConnection 的 30 秒上限），长思考模型
+   * 在 xhigh/max 下仍可用；命令层可随时取消。
+   * 返回的 model 与 endpoint 已用当前密钥精确脱敏，避免把 Key 带进日志。
+   *
+   * @throws 配置/网络错误、取消或超时。
+   */
+  async verifyThinking(
+    purpose: ThinkingPurpose,
+    signal?: AbortSignal,
+  ): Promise<ThinkingVerificationResult> {
+    if (signal?.aborted) {
+      throw new Error(tError("common.translationCancelled"));
+    }
+    const config = normalizeConfig(await this.options.getConfig());
+    const endpoint = resolveChatCompletionsUrl(config.baseUrl);
+    const body = JSON.stringify({
+      model: config.model,
+      stream: false,
+      ...sentThinkingFields(config, purpose),
+      // 固定短提示：与线上已 7/7 成功的 probe 完全一致，只给一句 user 指令；
+      // 不携带文档、术语、摘要或缓存内容，也不强加 max_tokens（部分官方模型不支持）。
+      messages: [
+        {
+          role: "user",
+          content: "Reply with exactly OK and no other final-answer text.",
+        },
+      ],
+    });
+    const started = Date.now();
+    const responseText = await this.postChatRaw(endpoint, config, body, signal);
+    const diagnostics = this.notifyResponse(responseText, purpose, config);
+    return {
+      // 展示/日志字段一律先脱敏：Key 可能被误填进 URL path 或 model 名。
+      model: redactRemoteText(config.model, config.apiKey),
+      endpoint: redactRemoteText(endpoint, config.apiKey),
+      latencyMs: Date.now() - started,
+      diagnostics,
     };
   }
 
@@ -2392,7 +2599,7 @@ export class OpenAITranslationProvider implements TranslationProvider {
       if (!ok) {
         throw createHttpError(status, responseText, config.apiKey, retryAfter);
       }
-      this.notifyResponse(responseText);
+      this.notifyResponse(responseText, "translation", config);
       return parseResultItems(extractAssistantContent(responseText));
     } catch (error) {
       if (signal?.aborted) {

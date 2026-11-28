@@ -325,6 +325,7 @@ npm run package
 
 - **全局术语表**：`globalStorage/glossary.json`，所有工作区共用。
 - **工作区术语表**：工作区根目录的 `.mbs-glossary.json`，可随仓库共享。“工作区”指 VS Code 当前打开的文件夹/工作区；多根工作区使用源文件所在的那个根目录。没有打开工作区时只加载全局术语表。
+- 全局和工作区术语表提供 JSONC 填写注释与示例；打开旧文件时也会补充说明，已有条目不变。支持行注释和块注释，但不支持尾随逗号；外部脚本如需读取该文件，也应使用支持 JSONC 的解析器。双语预览中，非空的全局/工作区术语按作用域显示在文档术语前，只读且可隐藏，隐藏后可从工具栏“更多操作”菜单重新显示；编辑和保存文档术语不会修改上级术语。
 - **文档术语表**：生成文档简报时由 AI 同时产出，和摘要/brief 一起保存在译文缓存的 `mbs-summary` 元数据中；预览的“文档简报”面板用流式卡片显示，点击卡片即可修改，支持添加/删除，或切到批量编辑粘贴 `source => target`。HTTP Provider 不能自动生成，但手动填写摘要后仍可在预览中编辑术语表。清空简报会同时清空文档术语表。
 - 合并顺序为 **全局 → 工作区 → 文档**；同名 `source` 以文档术语表为准。生成文档术语表时会把全局/工作区术语作为约束发给 AI，但只保留原文中至少出现两次、且不是用户术语重复项的词；同一 source 只允许一个 target，带 `/`、`、`、`or` 等并列译法、代码、URL、HTML 或原文=译文的条目会被丢弃。过滤只作用于新生成的条目；已有文档术语（包括用户编辑）原样保留。旧缓存里已经存在的坏条目不会自动删除，要彻底重建请先清除摘要再生成。
 - 预览工具栏的 **检查** 会在机器译文中查找未遵循的术语目标词和缺失的受保护 Markdown；结果按块汇总，选中一项会重译该块。译文锁定块不参与检查，避免覆盖手工成果。
@@ -363,8 +364,16 @@ npm run package
 | `markdownBilingualSync.provider` | `mock` | `mock`、`openai` 或 `http` |
 | `markdownBilingualSync.apiBaseUrl` | `https://api.openai.com/v1` | OpenAI 兼容接口，自动追加 `/chat/completions`；本机 HTTP 仅允许 localhost/127.0.0.1/[::1] |
 | `markdownBilingualSync.apiModel` | `gpt-4o-mini` | 服务端支持的模型名 |
-| `markdownBilingualSync.apiThinkingMode` | `default` | `default` 不发送 `enable_thinking`，由服务端决定；`enabled` 发送 true；`disabled` 发送 false。仅部分服务支持显式模式 |
-| `markdownBilingualSync.apiDisableThinking` | `false` | 旧版开关，仅在 `apiThinkingMode` 为 `default` 时生效；建议改用 `apiThinkingMode` |
+| `markdownBilingualSync.translationThinking` | `false` | 翻译、重译、回译及连接测试的思考开关 |
+| `markdownBilingualSync.briefThinking` | `true` | 文档简报生成（摘要、翻译要求与文档术语表）的独立思考开关 |
+| `markdownBilingualSync.reviewThinking` | `true` | 审校的独立思考开关 |
+| `markdownBilingualSync.translationReasoningEffort` | `default` | 翻译、重译、回译和连接测试的独立原生推理挡位 |
+| `markdownBilingualSync.briefReasoningEffort` | `default` | 文档简报生成的独立原生推理挡位 |
+| `markdownBilingualSync.reviewReasoningEffort` | `default` | 审校的独立原生推理挡位 |
+| `markdownBilingualSync.reasoningEffort` | `default` | 仅兼容已有旧统一挡位，已从设置界面移除；各用途显式选择（包括 `default`）优先 |
+| `markdownBilingualSync.thinkingStrength` | `default` | 独立的兼容 token 预算，不是 effort：`default` 跟随服务端；`low` / `medium` / `high` 分别请求 1024 / 4096 / 16384 的 `thinking_budget` |
+| `markdownBilingualSync.apiThinkingMode` | `default` | 仅兼容已有 settings.json，已从设置界面移除；仅显式旧配置且对应新开关尚未设置时作为回退 |
+| `markdownBilingualSync.apiDisableThinking` | `false` | 仅兼容已有 settings.json，已从设置界面移除；优先使用上面的三个独立开关 |
 | `markdownBilingualSync.apiBatchSize` | `50` | 单批块数硬上限；实际批次由 token 预算动态决定 |
 | `markdownBilingualSync.apiBatchTokenBudget` | `2000` | 每批输入内容的估算 token 预算；会避免过小批次，摘要/brief、邻块 context、用户批注、参考译文与术语表计入，输出另计 |
 | `markdownBilingualSync.translationConcurrency` | `8` | 文件级、文件内批次和手动请求共享的并发上限（1–100） |
@@ -383,6 +392,20 @@ npm run package
 | `markdownBilingualSync.assistantLanguage` | `target` | 文档简报（摘要、翻译要求）与审校批注的输出语言；`target` 跟随译文（默认）、`source` 跟随原文，或填 `zh-CN` 等 BCP-47 标签。文档术语表仍使用翻译语言对 |
 
 `provider`、接口、模型、HTTP 模板、批量设置和 `assistantLanguage` 是应用级设置，工作区不能覆盖。
+
+翻译、文档简报生成和审校各有独立的思考开关与独立的原生推理挡位。三个挡位选项均为 `default` / `low` / `medium` / `high` / `xhigh` / `max`，默认 `default`；请求、验证命令和日志只读取对应用途的挡位，不会串用。旧统一 `reasoningEffort` 仅在对应新选项尚未显式设置时作兼容回退；显式选择 `default` 也会覆盖旧值。关闭的管线仍不发送 effort 或预算，`default` 挡位仅省略 effort，不关闭思考。**推理预算保持原样，仍由原来的共享 `thinkingStrength` 控制，其默认值、映射及发送行为均未改变。**
+
+当前 Provider 使用 **Chat Completions**，原生挡位发送为 `reasoning_effort`；[OpenAI 文档](https://platform.openai.com/docs/guides/reasoning)中 **Responses** 的同义配置为 `reasoning.effort`，不是本插件当前请求的字段形状。`xhigh`、`max` 等挡位是否可用由服务端和模型决定；不支持时保留错误，不静默降档。HTTP 200 只代表请求被接受，不证明服务端执行了所选挡位。
+
+原 `thinkingStrength` 只控制独立的 `thinking_budget`，不是 effort，也不是输入分批预算。官方 `api.openai.com` 会省略不支持的 `enable_thinking` / `thinking_budget`，但不会因此屏蔽显式选择的原生 effort。插件不擅自发送模型可能不支持的 `reasoning_effort: "none"`，因此对不支持关闭字段的服务，“关闭”表示不请求这些思考参数，不能保证模型内部完全不推理。[SiliconFlow 的说明](https://docs.siliconflow.cn/en/userguide/capabilities/reasoning)也指出部分推理模型可能超过 token 预算。
+
+### 验证思考是否生效
+
+- 运行命令 `markdownBilingualSync.verifyThinking`（“验证思考模式”），或从“翻译设置”入口进入；选择翻译、文档简报、审校或全部用途。
+- 探测使用当前用途的真实开关、effort 和预算，发送固定短文本，不读取文档、不生成简报、不写缓存。可取消请求。结果及日常翻译/简报/审校的思考信息写入 **Markdown Bilingual Sync** 输出通道。
+- `[thinking]` 日志区分 `requestedMode` 与 `effectiveMode`，列出实际发送的 `sentEffort`、`sentEnableThinking`、`sentBudget`（如有），以及响应的 `reasoningTokens` / `reasoningChars`（如服务提供）。
+- `evidence: "observed"`：响应确有非空思考字段或正推理 token；`"not-observed"`：明确的零计数或空思考字段；`"unknown"`：服务未提供可验证元数据，**不能确认是否开启**。请求开启但无证据不会误报验证成功；请求关闭却仍返回思考证据会提示不一致。
+- 日志只记录枚举、布尔值和计数，不记录密钥、提示词、文档正文或模型思考正文。观察到思考并不等于证明服务端执行了某个具体 effort 挡位。
 
 ## 安全与隐私
 

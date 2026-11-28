@@ -50,6 +50,8 @@ export type OutboundMessage =
   /** 预览内有弹窗/输入框正在交互；宿主据此暂停自动刷新。 */
   | { type: "interaction"; active: boolean }
   | { type: "setLayout"; layout: PreviewLayout }
+  /** 摘要面板「全局/工作区术语」只读区显示状态；宿主持久化到 globalState。 */
+  | { type: "setScopedGlossaryVisible"; visible: boolean }
   | { type: "togglePaneReadonly"; pane: "source" | "target" }
   | { type: "sync" }
   | { type: "openTaskPanel" }

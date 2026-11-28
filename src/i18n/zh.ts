@@ -63,8 +63,44 @@ export const UI_TEXT = {
     testProgressTitle: "测试 AI 翻译连接",
     testProgressMessage: "正在发送测试请求…",
     testSuccess: "翻译连接成功：{model} · {latency} ms{thinking} · 示例译文：{sample}",
-    testThinkingDisabled: " · 已关闭思考模式",
-    testThinkingEnabled: " · 已开启思考模式",
+    testThinkingDisabled:
+      " · 已请求关闭思考（实际证据见思考日志）",
+    testThinkingEnabled:
+      " · 已请求开启思考（实际证据见思考日志）",
+    verifyThinkingTitle: "验证思考模式",
+    verifyThinkingPlaceholder: "用最小请求探测当前开关；不会写入缓存",
+    verifyThinkingPurposeTranslation: "翻译",
+    verifyThinkingPurposeBrief: "文档简报",
+    verifyThinkingPurposeReview: "审校",
+    verifyThinkingPurposeAll: "全部三个用途",
+    verifyThinkingSwitchEnabled: "开关开启",
+    verifyThinkingSwitchDisabled: "开关关闭",
+    verifyThinkingSwitchDefault: "服务端默认",
+    verifyThinkingItemDescription: "开关：{state} · 思考档位：{effort}",
+    verifyThinkingAllDescription:
+      "用各自当前开关探测翻译、文档简报与审校",
+    verifyThinkingProgressTitle: "验证思考模式",
+    verifyThinkingProgressMessage: "正在探测{purpose}…",
+    verifyThinkingRequiresOpenAI:
+      "思考验证仅支持 OpenAI 兼容服务。请先在设置中将 markdownBilingualSync.provider 改为 openai。",
+    verifyThinkingObserved:
+      "已观测到 {purpose} 的思考证据（模型 {model}，{latency} ms）。这只证明响应含思考，不证明服务端执行了所选档位。",
+    verifyThinkingObservedDisabled:
+      "{purpose} 的思考开关已关闭，但响应仍含思考证据（模型 {model}，{latency} ms）。服务端可能未遵守该开关，请检查服务。",
+    verifyThinkingNotObservedEnabled:
+      "{purpose} 请求了思考，但响应没有思考证据（模型 {model}，{latency} ms），无法确认该请求设置已生效。",
+    verifyThinkingNotObservedDisabled:
+      "{purpose} 的思考开关已关闭，响应未返回思考证据（模型 {model}，{latency} ms）。",
+    verifyThinkingUnknownEnabled:
+      "{purpose} 的响应没有思考元数据（模型 {model}，{latency} ms），无法确认思考是否生效。",
+    verifyThinkingUnknownDisabled:
+      "{purpose} 的思考开关已关闭，但响应没有思考元数据（模型 {model}，{latency} ms），无法确认服务端行为。",
+    verifyThinkingCancelled: "已取消思考验证。",
+    verifyThinkingOutputHint: "详细结果已写入 Markdown Bilingual Sync 输出通道。",
+    verifyThinkingAllSummary:
+      "已探测 {count} 个用途。请求/生效设置与观测证据见输出通道。",
+    verifyThinkingAction: "验证思考模式…",
+    verifyThinkingActionDescription: "用最小请求探测各思考开关",
     noApiKey: "尚未保存 AI 翻译 API Key。",
     confirmClearApiKey: "清除已保存的 AI 翻译 API Key？",
     clearApiKeyAction: "清除密钥",
@@ -326,6 +362,13 @@ export const UI_TEXT = {
       glossaryHint:
         "随文档简报生成；重新生成会保留已有条目。同名 source 的文档术语优先于全局/工作区术语表。",
       glossaryNeedsSummary: "先生成文档简报，才能创建文档术语表。",
+      scopedGlossaryTitle: "全局与工作区术语表",
+      scopedGlossaryGlobal: "全局术语表",
+      scopedGlossaryWorkspace: "工作区术语表",
+      scopedGlossaryCount: "{count} 条",
+      scopedGlossaryReadonly: "只读 · 通过术语表命令编辑",
+      scopedGlossaryHide: "隐藏全局与工作区术语",
+      scopedGlossaryShow: "显示全局与工作区术语",
       saveGlossary: "保存术语表",
       briefAdvanced: "翻译要求（可选）",
       briefFilled: "已填 {count} 项",

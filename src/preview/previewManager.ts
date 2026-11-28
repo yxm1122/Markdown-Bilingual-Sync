@@ -46,6 +46,16 @@ import {
   formatDocumentGlossary,
   parseDocumentGlossaryText,
 } from "../glossary/documentGlossary";
+import {
+  GlossaryStore,
+  GlossaryStoreError,
+} from "../glossary/glossaryStore";
+import {
+  normalizePreviewScopedGlossary,
+  normalizeScopedGlossaryVisible,
+  SCOPED_GLOSSARY_VISIBLE_STATE_KEY,
+  type PreviewScopedGlossaryView,
+} from "./scopedGlossary";
 import { formatText, getLocale, UI_TEXT } from "../i18n";
 import { createMarkdownRuntime } from "../markdown/markdown";
 import { parseMarkdownDocument } from "../markdown/segmenter";
@@ -130,6 +140,7 @@ interface PendingPairedLock {
   /** 回译生成、即将写入源文件的文本（用于重新计算哈希）。 */
   generatedSourceText: string;
 }
+
 
 /**
  * 错误页文本转义。
@@ -223,6 +234,26 @@ export class PreviewManager implements vscode.Disposable {
   private readonly commandContext = new PreviewCommandContext();
   /** 活动编辑器监听；文本编辑器拿到焦点时同步清除预览上下文。 */
   private readonly activeEditorListener: vscode.Disposable;
+  /** 只读术语表读取器：只读全局/工作区文件，不参与任何写回。 */
+  private readonly glossaryStore: GlossaryStore;
+  /** 摘要面板「全局/工作区术语」只读区是否显示；持久化到 globalState。 */
+  private glossaryVisible: boolean;
+  /** 按工作区缓存只读术语快照；术语表文件或打开文档变化时整体失效。 */
+  private readonly scopedGlossaryCache = new Map<
+    string,
+    PreviewScopedGlossaryView
+  >();
+  /** 进行中的快照读取，避免同一工作区并发重复读文件。 */
+  private readonly scopedGlossaryLoads = new Map<
+    string,
+    Promise<PreviewScopedGlossaryView>
+  >();
+  /** 术语快照失效代数；旧读取返回时只有同代结果可以写缓存。 */
+  private scopedGlossaryGeneration = 0;
+  /** 术语表变化后的去抖刷新计时器。 */
+  private scopedGlossaryRefreshTimer?: ReturnType<typeof setTimeout>;
+  /** 全局/工作区术语表文件监听与术语表文档编辑监听。 */
+  private readonly glossaryWatchers: vscode.Disposable[] = [];
 
   /**
    * @param context 扩展上下文，提供 globalState 与 extensionUri。
@@ -244,6 +275,14 @@ export class PreviewManager implements vscode.Disposable {
     this.layout = normalizePreviewLayout(
       context.globalState.get(PREVIEW_LAYOUT_STATE_KEY),
     );
+    this.glossaryStore = new GlossaryStore(context);
+    this.glossaryVisible = normalizeScopedGlossaryVisible(
+      context.globalState.get(SCOPED_GLOSSARY_VISIBLE_STATE_KEY),
+    );
+    // 测试替身可能没有 globalStorageUri；真实扩展上下文总是提供它。
+    if (context.globalStorageUri) {
+      this.registerGlossaryWatchers();
+    }
     this.activeEditorListener = vscode.window.onDidChangeActiveTextEditor(
       (editor) => {
         this.commandContext.trackActiveEditor(
@@ -305,6 +344,167 @@ export class PreviewManager implements vscode.Disposable {
     for (const session of this.panels.values()) {
       void session.update();
     }
+  }
+
+  /** 摘要面板「全局/工作区术语」只读区当前是否显示。 */
+  get scopedGlossaryVisible(): boolean {
+    return this.glossaryVisible;
+  }
+
+  /**
+   * 切换「全局/工作区术语」只读区的显示状态并持久化。
+   * @param visible 新状态；与当前相同时直接返回，避免无谓刷新。
+   * @sideeffect 写 globalState；所有已打开面板重新渲染。
+   */
+  async setScopedGlossaryVisible(visible: boolean): Promise<void> {
+    if (visible === this.glossaryVisible) {
+      return;
+    }
+    this.glossaryVisible = visible;
+    await this.context.globalState.update(
+      SCOPED_GLOSSARY_VISIBLE_STATE_KEY,
+      visible,
+    );
+    for (const session of this.panels.values()) {
+      void session.update();
+    }
+  }
+
+  /**
+   * 读取指定源文件适用的全局/工作区术语只读快照。
+   *
+   * 结果按工作区缓存，术语表文件或打开文档变化时失效；文件缺失/没有工作区
+   * 都按空表处理，解析告警只进入 warnings，不阻塞预览。
+   * @param sourceUri 预览对应的源文件，用于定位工作区术语表。
+   */
+  async loadScopedGlossaryFor(
+    sourceUri: vscode.Uri,
+  ): Promise<PreviewScopedGlossaryView> {
+    const folder = vscode.workspace.getWorkspaceFolder(sourceUri);
+    const key = folder?.uri.toString() ?? "";
+    const cached = this.scopedGlossaryCache.get(key);
+    if (cached) {
+      return cached;
+    }
+    let loading = this.scopedGlossaryLoads.get(key);
+    if (!loading) {
+      const generation = this.scopedGlossaryGeneration;
+      loading = this.readScopedGlossary(sourceUri)
+        .then((view) => {
+          // 失效后旧读取可能晚到：只允许同代结果写缓存，避免复活旧快照。
+          if (generation === this.scopedGlossaryGeneration) {
+            this.scopedGlossaryCache.set(key, view);
+          }
+          return view;
+        })
+        .finally(() => {
+          // 只有仍是当前 loading 才清理，避免误删同 key 的新读取。
+          if (this.scopedGlossaryLoads.get(key) === loading) {
+            this.scopedGlossaryLoads.delete(key);
+          }
+        });
+      this.scopedGlossaryLoads.set(key, loading);
+    }
+    return loading;
+  }
+
+  /** 注册全局/工作区术语表与已打开术语表文档的变化监听。 */
+  private registerGlossaryWatchers(): void {
+    const onDiskChange = (): void => this.onScopedGlossaryChanged();
+    const globalFile = this.glossaryStore.glossaryUri;
+    const watchers = [
+      vscode.workspace.createFileSystemWatcher("**/.mbs-glossary.json"),
+      vscode.workspace.createFileSystemWatcher(
+        new vscode.RelativePattern(
+          vscode.Uri.joinPath(globalFile, ".."),
+          path.basename(globalFile.fsPath),
+        ),
+      ),
+    ];
+    for (const watcher of watchers) {
+      watcher.onDidChange(onDiskChange);
+      watcher.onDidCreate(onDiskChange);
+      watcher.onDidDelete(onDiskChange);
+      this.glossaryWatchers.push(watcher);
+    }
+    // 打开中的术语表尚未保存时，GlossaryStore 读到的是编辑器内容；这里跟随输入刷新。
+    this.glossaryWatchers.push(
+      vscode.workspace.onDidChangeTextDocument((event) => {
+        if (this.isGlossaryUri(event.document.uri)) {
+          this.onScopedGlossaryChanged();
+        }
+      }),
+      vscode.workspace.onDidSaveTextDocument((document) => {
+        if (this.isGlossaryUri(document.uri)) {
+          this.onScopedGlossaryChanged();
+        }
+      }),
+    );
+  }
+
+  /** URI 是否指向全局或工作区术语表文件。 */
+  private isGlossaryUri(uri: vscode.Uri): boolean {
+    const fsPath = uri.fsPath;
+    return (
+      fsPath === this.glossaryStore.glossaryUri.fsPath ||
+      fsPath.endsWith(`${path.sep}.mbs-glossary.json`) ||
+      fsPath.endsWith("/.mbs-glossary.json")
+    );
+  }
+
+  /** 术语表变化：失效缓存并去抖刷新所有面板。 */
+  private onScopedGlossaryChanged(): void {
+    this.scopedGlossaryGeneration += 1;
+    this.scopedGlossaryCache.clear();
+    this.scopedGlossaryLoads.clear();
+    if (this.scopedGlossaryRefreshTimer !== undefined) {
+      clearTimeout(this.scopedGlossaryRefreshTimer);
+    }
+    this.scopedGlossaryRefreshTimer = setTimeout(() => {
+      this.scopedGlossaryRefreshTimer = undefined;
+      for (const session of this.panels.values()) {
+        void session.update();
+      }
+    }, 150);
+  }
+
+  /** 只读读取全局/工作区术语表；任何读取错误都降级为 warnings。 */
+  private async readScopedGlossary(
+    sourceUri: vscode.Uri,
+  ): Promise<PreviewScopedGlossaryView> {
+    const view: PreviewScopedGlossaryView = {
+      global: [],
+      workspace: [],
+      warnings: [],
+    };
+    if (!this.context.globalStorageUri) {
+      return view;
+    }
+    // 两个作用域独立读取与降级：任一文件损坏时另一个仍可展示。
+    try {
+      const global = await this.glossaryStore.readScope("global", sourceUri);
+      view.global = global.entries;
+      view.warnings.push(...global.warnings);
+    } catch (error) {
+      view.warnings.push(formatError(error));
+    }
+    try {
+      const workspace = await this.glossaryStore.readScope(
+        "workspace",
+        sourceUri,
+      );
+      view.workspace = workspace.entries;
+      view.warnings.push(...workspace.warnings);
+    } catch (error) {
+      // 没有工作区/源文件在工作区外：按空表展示，不提示；
+      // 文件存在但解析失败：保留告警，另一个作用域仍照常展示。
+      if (!(
+        error instanceof GlossaryStoreError && error.code === "no-workspace"
+      )) {
+        view.warnings.push(formatError(error));
+      }
+    }
+    return view;
   }
 
   /**
@@ -500,6 +700,15 @@ export class PreviewManager implements vscode.Disposable {
     this.panels.clear();
     this.commandContext.clear();
     this.activeEditorListener.dispose();
+    if (this.scopedGlossaryRefreshTimer !== undefined) {
+      clearTimeout(this.scopedGlossaryRefreshTimer);
+      this.scopedGlossaryRefreshTimer = undefined;
+    }
+    for (const watcher of this.glossaryWatchers.splice(0)) {
+      watcher.dispose();
+    }
+    this.scopedGlossaryCache.clear();
+    this.scopedGlossaryLoads.clear();
     void vscode.commands.executeCommand(
       "setContext",
       PREVIEW_ACTIVE_CONTEXT_KEY,
@@ -1247,6 +1456,10 @@ class PreviewPanelSession implements vscode.Disposable {
       const summaryStale = summary
         ? summary.sourceHash !== summarySourceHash(state.sourceText)
         : false;
+      // 全局/工作区术语只读展示；读取失败只产生告警，不影响本次渲染。
+      const scopedGlossary = await this.manager.loadScopedGlossaryFor(
+        this.sourceUri,
+      );
       const model = buildPreviewModel({
         sourceText: state.sourceText,
         cacheText: cacheTextOverride ?? state.cacheText,
@@ -1280,6 +1493,7 @@ class PreviewPanelSession implements vscode.Disposable {
             glossaryText: formatDocumentGlossary(summary?.glossary ?? []),
             glossaryCount: summary?.glossary?.length ?? 0,
           },
+          scopedGlossary,
         },
       });
       if (this.disposed || version !== this.updateVersion) {
@@ -1292,7 +1506,12 @@ class PreviewPanelSession implements vscode.Disposable {
         source: this.sourceReadonly,
         target: this.targetReadonly,
       };
-      const appState = { model, layout, readonly };
+      const appState = {
+        model,
+        layout,
+        readonly,
+        scopedGlossaryVisible: this.manager.scopedGlossaryVisible,
+      };
       if (!this.webviewReady) {
         // 首次加载（或脚本尚未 ready）才写入完整壳；之后只发 state 消息。
         this.panel.webview.html = buildPreviewAppShell({
@@ -1479,6 +1698,8 @@ class PreviewPanelSession implements vscode.Disposable {
         : undefined;
     const assistValue = message.value === true;
     const interactionActive = message.active === true;
+    const requestedScopedGlossaryVisible =
+      typeof message.visible === "boolean" ? message.visible : undefined;
     const blocks = parseBlockSelections(message.blocks);
     try {
       switch (type) {
@@ -1518,6 +1739,13 @@ class PreviewPanelSession implements vscode.Disposable {
           await this.manager.setPreviewLayout(layout);
           break;
         }
+        case "setScopedGlossaryVisible":
+          if (requestedScopedGlossaryVisible !== undefined) {
+            await this.manager.setScopedGlossaryVisible(
+              requestedScopedGlossaryVisible,
+            );
+          }
+          break;
         case "togglePaneReadonly":
           if (pane === "source") {
             this.sourceReadonly = !this.sourceReadonly;

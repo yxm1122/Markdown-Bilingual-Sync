@@ -6,8 +6,8 @@ import type { ErrorMessage } from "./types";
 export const GLOSSARY_ERRORS = [
   {
     key: "glossary.invalidJson",
-    en: "The glossary file glossary.json is not valid JSON. Fix the syntax and retry.",
-    zh: "术语表 glossary.json 不是有效的 JSON。请修正语法后重试。",
+    en: "The glossary file is not valid JSON with comments. // and /* */ comments are supported; fix the remaining syntax and retry.",
+    zh: "术语表文件不是有效的 JSONC。已支持 // 与 /* */ 注释，请修正其余语法后重试。",
   },
   {
     key: "glossary.notArray",

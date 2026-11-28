@@ -164,12 +164,14 @@ export function makeState(
   overrides: Partial<{
     layout: BootData["state"]["layout"];
     readonly: PreviewReadonlyState;
+    scopedGlossaryVisible: boolean;
   }> = {},
 ): BootData["state"] {
   return {
     model,
     layout: overrides.layout ?? "columns",
     readonly: overrides.readonly ?? { source: false, target: false },
+    scopedGlossaryVisible: overrides.scopedGlossaryVisible ?? true,
   };
 }
 
@@ -179,11 +181,12 @@ export function makeBoot(
   overrides: Partial<Omit<BootData, "state">> & {
     layout?: BootData["state"]["layout"];
     readonly?: PreviewReadonlyState;
+    scopedGlossaryVisible?: boolean;
   } = {},
 ): BootData {
-  const { layout, readonly, ...rest } = overrides;
+  const { layout, readonly, scopedGlossaryVisible, ...rest } = overrides;
   return {
-    state: makeState(model, { layout, readonly }),
+    state: makeState(model, { layout, readonly, scopedGlossaryVisible }),
     ...rest,
   };
 }

@@ -263,6 +263,11 @@ async function main(): Promise<void> {
     assist: {
       stableTranslation: true,
       summaryContext: true,
+      scopedGlossary: {
+        global: [{ source: "Global term", target: "全局术语" }],
+        workspace: [{ source: "Workspace term", target: "工作区术语" }],
+        warnings: [],
+      },
       summary: {
         text:
           "这是一份用于演示双语预览的示例文档，涵盖标题、段落、列表、表格、代码、公式和脚注。摘要会作为整篇文档的上下文参与翻译，并在预算内随请求发送。",

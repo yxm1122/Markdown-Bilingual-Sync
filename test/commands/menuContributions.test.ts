@@ -40,6 +40,7 @@ const VISIBLE_PALETTE = [
   "markdownBilingualSync.translationSettings",
   "markdownBilingualSync.manageGlossaries",
   "markdownBilingualSync.batchOperations",
+  "markdownBilingualSync.verifyThinking",
 ];
 
 const PREVIEW_PALETTE = [
@@ -94,7 +95,7 @@ describe("command palette", () => {
     }
   });
 
-  it("keeps exactly the six aggregate entries visible without a preview", () => {
+  it("keeps exactly the seven aggregate entries visible without a preview", () => {
     const plain = palette.filter(
       (entry) =>
         entry.when === undefined ||

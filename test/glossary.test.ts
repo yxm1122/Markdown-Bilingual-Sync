@@ -5,6 +5,7 @@ import {
   parseGlossaryText,
   prioritizeGlossaryEntries,
 } from "../src/glossary/glossary";
+import { serializeGlossaryTemplate } from "../src/glossary/glossaryComments";
 
 describe("parseGlossaryText", () => {
   it("parses a JSON array and trims terms", () => {
@@ -26,7 +27,8 @@ describe("parseGlossaryText", () => {
   });
 
   it("rejects invalid JSON and unsupported shapes", () => {
-    expect(() => parseGlossaryText("{oops")).toThrow(/不是有效的 JSON/);
+    // 文案由 i18n 维护（JSONC 措辞），这里只断言解析失败，不绑定具体语言。
+    expect(() => parseGlossaryText("{oops")).toThrow(/JSON/);
     expect(() => parseGlossaryText('{"items":[]}')).toThrow(/JSON 数组/);
     expect(() => parseGlossaryText('"text"')).toThrow(/JSON 数组/);
   });
@@ -118,5 +120,36 @@ describe("parseGlossaryText", () => {
     const result = parseGlossaryText(JSON.stringify(many));
     expect(result.entries).toHaveLength(1000);
     expect(result.warnings.join("\n")).toContain("最多支持 1000 条");
+  });
+
+  it("ignores JSONC comments without changing effective entries", () => {
+    const result = parseGlossaryText(
+      [
+        "// header comment",
+        "{",
+        '  /* block comment */ "entries": [',
+        '    // { "source": "cache", "target": "缓存" }',
+        '    { "source": "API", "target": "接口" } // inline',
+        "  ]",
+        "}",
+      ].join("\n"),
+    );
+    expect(result.entries).toEqual([{ source: "API", target: "接口" }]);
+    expect(result.warnings).toEqual([]);
+  });
+
+  it("parses the documented empty template as an empty glossary", () => {
+    const result = parseGlossaryText(serializeGlossaryTemplate());
+    expect(result.entries).toEqual([]);
+    expect(result.warnings).toEqual([]);
+  });
+
+  it("still rejects broken JSON and trailing commas", () => {
+    expect(() => parseGlossaryText("// only a comment")).toThrow(/JSON/);
+    expect(() =>
+      parseGlossaryText(
+        ["[", '  { "source": "API", "target": "接口" },', "]"].join("\n"),
+      ),
+    ).toThrow(/JSON/);
   });
 });

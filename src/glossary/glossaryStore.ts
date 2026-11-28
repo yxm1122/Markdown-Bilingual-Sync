@@ -7,9 +7,11 @@
  *
  * 合并顺序为 全局 → 工作区，后出现的同名 source 覆盖前面的条目。
  * 文档级 AI 术语表存在译文缓存的摘要元数据中，不在这里读取。
+ * 文件头注释由 glossaryComments 生成：新建/打开时补说明，合并只替换数组内容；注释不是术语。
  *
  * 关键不变量：
  * - 文件不存在时 load 返回空表且不报错；open 会先创建空文件；
+ * - 打开术语表时把已打开文档的语言切到 jsonc（仅这两个文件），注释不会被 JSON 语言服务报错；
  * - 已打开文档优先于磁盘内容，确保用户未保存的编辑立即生效；
  * - 更新操作在按 URI 串行队列内完成读取、合并与写入；
  * - 已打开且未保存的术语表拒绝写入；已打开且干净时用 WorkspaceEdit 更新；
@@ -30,9 +32,14 @@ import {
 import {
   applyGlossaryPatch,
   assertGlossaryPatch,
-  serializeGlossaryFile,
   type GlossaryPatch,
 } from "./glossaryPatch";
+import {
+  ensureGlossaryHeader,
+  serializeDocumentedGlossary,
+  serializeGlossaryTemplate,
+  serializeMergedGlossary,
+} from "./glossaryComments";
 
 const WORKSPACE_GLOSSARY_FILE = ".mbs-glossary.json";
 
@@ -45,6 +52,12 @@ export interface GlossaryScopeSnapshot {
   uri: vscode.Uri;
   entries: GlossaryEntry[];
   warnings: string[];
+}
+
+/** 只读消费者的多作用域快照；没有工作区时省略 workspace，不抛错。 */
+export interface GlossaryScopesSnapshot {
+  global: GlossaryScopeSnapshot;
+  workspace?: GlossaryScopeSnapshot;
 }
 
 /** 单个作用域的更新结果；before 为写入前的有效条目。 */
@@ -96,10 +109,14 @@ export class GlossaryStore {
     return vscode.Uri.joinPath(folder.uri, WORKSPACE_GLOSSARY_FILE);
   }
 
-  /** 在编辑器中打开全局术语表；必要时先创建空 JSON 数组文件。 */
+  /** 在编辑器中打开全局术语表；必要时先创建带文件头注释的空数组文件。 */
   async open(): Promise<void> {
     const uri = this.glossaryUri;
-    await this.ensureFile(uri);
+    // 与 updateScope 共用同一把 URI 写锁：避免 open 读到的旧内容在并发合并后覆盖回去。
+    await this.withWriteLock(uri, async () => {
+      await this.ensureFile(uri);
+      await this.ensureDocumented(uri);
+    });
     await this.openUri(uri);
   }
 
@@ -114,7 +131,11 @@ export class GlossaryStore {
       return false;
     }
     const uri = this.workspaceGlossaryUri(folder);
-    await this.ensureFile(uri);
+    // 与 updateScope 共用同一把 URI 写锁，避免覆盖并发写入的条目。
+    await this.withWriteLock(uri, async () => {
+      await this.ensureFile(uri);
+      await this.ensureDocumented(uri);
+    });
     await this.openUri(uri);
     return true;
   }
@@ -169,6 +190,27 @@ export class GlossaryStore {
   }
 
   /**
+   * 只读读取全局与工作区两个作用域，供双语预览等展示使用。
+   *
+   * - 全局作用域总是返回；文件缺失时 entries 为空、不报错；
+   * - 没有可用工作区（或源文件在工作区外）时省略 workspace，不抛 no-workspace；
+   * - 绝不写文件，也不触发注释补写。
+   */
+  async readScopes(sourceUri?: vscode.Uri): Promise<GlossaryScopesSnapshot> {
+    const global = await this.readScope("global");
+    const folder = sourceUri
+      ? vscode.workspace.getWorkspaceFolder(sourceUri)
+      : this.resolveWorkspaceFolder();
+    if (!folder) {
+      return { global };
+    }
+    return {
+      global,
+      workspace: await this.readScope("workspace", sourceUri),
+    };
+  }
+
+  /**
    * 在一个串行队列内合并更新单个作用域。
    *
    * merge 会先检查现有文件：结构无效或超过上限时拒绝，避免重写时丢数据；
@@ -216,10 +258,11 @@ export class GlossaryStore {
         MAX_USER_GLOSSARY_ENTRIES,
       );
       assertGlossaryPatch(patched);
+      // 合并保留文件里已有的注释与其他顶层字段；整体替换写出带头注释的完整文件。
       const nextText =
         patch.mode === "merge"
           ? serializeMergedGlossary(baseText, patched.entries)
-          : serializeGlossaryFile(patched.entries);
+          : serializeDocumentedGlossary(patched.entries);
       await this.writeText(uri, nextText, openDocument, baseText);
 
       return {
@@ -293,7 +336,8 @@ export class GlossaryStore {
       return openDocument.getText();
     }
     try {
-      return new TextDecoder("utf-8").decode(
+      // ignoreBOM 保留文件开头的 BOM：合并/补注释后原样写回，不能因为解码悄悄丢掉它。
+      return new TextDecoder("utf-8", { ignoreBOM: true }).decode(
         await vscode.workspace.fs.readFile(uri),
       );
     } catch (error) {
@@ -397,13 +441,56 @@ export class GlossaryStore {
     }
   }
 
-  /** 打开指定术语表文件。 */
+  /**
+   * 打开指定术语表文件。
+   *
+   * 文件名仍是 .json，但内容是 JSONC（带注释）；只对这两个术语表文件把已打开文档的
+   * 语言切到 jsonc，避免 VS Code 的 JSON 语言服务把注释报成语法错误，也不做全局
+   * 文件关联（其他 glossary.json 不受影响）。
+   */
   private async openUri(uri: vscode.Uri): Promise<void> {
-    const document = await vscode.workspace.openTextDocument(uri);
+    let document = await vscode.workspace.openTextDocument(uri);
+    if (document.languageId !== "jsonc") {
+      // 切换语言可能返回新的文档实例，后续展示必须用它，避免拿已失效的旧实例。
+      document = await vscode.languages.setTextDocumentLanguage(
+        document,
+        "jsonc",
+      );
+    }
     await vscode.window.showTextDocument(document, { preview: false });
   }
 
-  /** 确保术语表文件存在；不存在时创建空数组文件。 */
+  /**
+   * 给已存在的术语表补文件头注释。
+   * 调用方（open/openWorkspaceGlossary）必须已持有该 URI 的写锁，避免与 updateScope 并发覆盖。
+   * 用户有未保存修改、读取失败或写入失败时静默跳过：注释只是辅助信息，不应阻塞打开。
+   */
+  private async ensureDocumented(uri: vscode.Uri): Promise<void> {
+    try {
+      const openDocument = this.findOpenDocument(uri);
+      if (openDocument?.isDirty) {
+        return;
+      }
+      const baseText = openDocument
+        ? openDocument.getText()
+        : await this.readText(uri);
+      if (baseText === undefined) {
+        return;
+      }
+      const nextText = ensureGlossaryHeader(baseText);
+      if (nextText === baseText) {
+        return;
+      }
+      await this.writeText(uri, nextText, openDocument, baseText);
+    } catch (error) {
+      if (error instanceof GlossaryStoreError) {
+        return;
+      }
+      throw error;
+    }
+  }
+
+  /** 确保术语表文件存在；不存在时创建带文件头注释的空数组文件。 */
   private async ensureFile(uri: vscode.Uri): Promise<void> {
     await vscode.workspace.fs.createDirectory(
       vscode.Uri.file(path.dirname(uri.fsPath)),
@@ -419,32 +506,8 @@ export class GlossaryStore {
       }
       await vscode.workspace.fs.writeFile(
         uri,
-        new TextEncoder().encode(serializeGlossaryFile([])),
+        new TextEncoder().encode(serializeGlossaryTemplate()),
       );
     }
   }
-}
-
-/**
- * merge 写入时保留现有 `{ "entries": [...] }` 包装与其他顶层字段；
- * 裸数组文件继续写裸数组，replace 模式始终写裸数组。
- */
-function serializeMergedGlossary(
-  baseText: string | undefined,
-  entries: readonly GlossaryEntry[],
-): string {
-  if (baseText?.trim()) {
-    try {
-      const parsed: unknown = JSON.parse(baseText);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        const record = parsed as Record<string, unknown>;
-        if (Array.isArray(record.entries)) {
-          return `${JSON.stringify({ ...record, entries }, null, 2)}\n`;
-        }
-      }
-    } catch {
-      // inspectGlossaryText 已在 merge 前校验过 JSON；这里只做防御性回退。
-    }
-  }
-  return serializeGlossaryFile(entries);
 }

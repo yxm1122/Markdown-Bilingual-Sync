@@ -1,18 +1,21 @@
 /**
  * 术语表解析（glossary/glossary）
  *
- * 职责：把用户编辑的 glossary.json 解析为去重后的术语条目，并收集可展示的警告。
+ * 职责：把用户编辑的 glossary.json（JSONC，允许行注释与块注释）解析为去重后的
+ * 术语条目，并收集可展示的警告。
  * 术语只会作为提示词上下文与纯文本替换使用，不参与 Markdown 结构解析。
  *
  * 关键不变量：
  * - 最多保留 MAX_USER_GLOSSARY_ENTRIES 条；source 不区分大小写去重，后出现的条目覆盖先出现的；
  * - 单项 source/target 去除首尾空白，超过 MAX_TERM_LENGTH 或缺失时忽略并警告；
+ * - 注释不是数据：先剥离注释再解析，注释行永远不会成为术语；
  * - 解析失败抛本地化错误；可恢复问题通过 warnings 返回，不中断翻译。
  *
  * 外部依赖：仅 translation/types 的 GlossaryEntry；不做 I/O。
  */
 import type { GlossaryEntry } from "../translation/types";
 import { tError } from "../i18n/errors";
+import { stripJsonComments } from "./glossaryComments";
 
 /** 用户术语表（全局/工作区）的条目上限。 */
 export const MAX_USER_GLOSSARY_ENTRIES = 1000;
@@ -173,11 +176,11 @@ export interface GlossaryInspection {
   overflow: boolean;
 }
 
-/** 解析顶层 JSON 并取出条目数组；结构错误抛出本地化错误。 */
+/** 剥离 JSONC 注释后解析顶层 JSON 并取出条目数组；结构错误抛出本地化错误。 */
 function readGlossaryItems(text: string): unknown[] {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(text);
+    parsed = JSON.parse(stripJsonComments(text));
   } catch {
     throw new GlossaryParseError(
       "invalid-json",

@@ -18,7 +18,15 @@ const manifest = JSON.parse(
       title?: string;
       properties: Record<
         string,
-        { description?: string; enumDescriptions?: string[] }
+        {
+          type?: string;
+          description?: string;
+          enumDescriptions?: string[];
+          enum?: string[];
+          default?: unknown;
+          order?: number;
+          deprecationMessage?: string;
+        }
       >;
     };
   };
@@ -79,7 +87,7 @@ describe("package manifest localization", () => {
     const regularCommands = manifest.contributes.commands.filter(
       (command) => !command.command.startsWith("markdownBilingualSync.task."),
     );
-    expect(regularCommands).toHaveLength(25);
+    expect(regularCommands).toHaveLength(26);
     expect(taskCommands).toHaveLength(7);
     for (const command of regularCommands) {
       expect(command.title).toMatch(/^%command\.[\w]+\.title%$/);
@@ -94,7 +102,7 @@ describe("package manifest localization", () => {
     const view = manifest.contributes.views["markdownBilingualSyncTasks"][0];
     expect(view.name).toBe("%view.tasks.name%");
     const properties = Object.values(manifest.contributes.configuration.properties);
-    expect(properties).toHaveLength(21);
+    expect(properties).toHaveLength(26);
     for (const property of properties) {
       expect(property.description).toMatch(/^%configuration\.[\w]+\.description%$/);
     }
@@ -108,6 +116,123 @@ describe("package manifest localization", () => {
       );
     }
     expect(manifest.l10n).toBe("./l10n");
+  });
+
+  it("declares the three independent thinking switches and the strength setting", () => {
+    const properties = manifest.contributes.configuration.properties;
+    const switches = [
+      ["markdownBilingualSync.translationThinking", false],
+      ["markdownBilingualSync.briefThinking", true],
+      ["markdownBilingualSync.reviewThinking", true],
+    ] as const;
+    for (const [key, expectedDefault] of switches) {
+      expect(properties[key], key).toBeTruthy();
+      expect(properties[key].type).toBe("boolean");
+      expect(properties[key].default).toBe(expectedDefault);
+      expect(properties[key].description).toBe(
+        `%configuration.${key.split(".")[1]}.description%`,
+      );
+    }
+
+    const strength = properties["markdownBilingualSync.thinkingStrength"];
+    expect(strength).toBeTruthy();
+    expect(strength.type).toBe("string");
+    expect(strength.default).toBe("default");
+    expect(strength.enum).toEqual(["default", "low", "medium", "high"]);
+    expect(strength.enumDescriptions).toHaveLength(4);
+    for (const description of strength.enumDescriptions ?? []) {
+      expect(description).toMatch(
+        /^%configuration\.thinkingStrength\.enumDescription\.(default|low|medium|high)%$/,
+      );
+    }
+
+    // 旧总开关不再贡献到设置 UI，只在代码中兼容读取，避免与新开关并列成多个主控制。
+    for (const legacyKey of [
+      "markdownBilingualSync.apiThinkingMode",
+      "markdownBilingualSync.apiDisableThinking",
+    ]) {
+      expect(properties[legacyKey], legacyKey).toBeUndefined();
+    }
+  });
+
+  it("declares per-purpose native reasoning effort independently from the thinking token budget", () => {
+    const properties = manifest.contributes.configuration.properties;
+
+    // 旧统一 reasoningEffort 不再贡献到设置 UI，只在代码中兼容显式旧值。
+    expect(properties["markdownBilingualSync.reasoningEffort"]).toBeUndefined();
+    expect(nlsEn["configuration.reasoningEffort.description"]).toBeUndefined();
+
+    const purposes = [
+      ["translation", 14],
+      ["brief", 15],
+      ["review", 16],
+    ] as const;
+    for (const [purpose, order] of purposes) {
+      const key = `markdownBilingualSync.${purpose}ReasoningEffort`;
+      const effort = properties[key];
+      expect(effort, key).toBeTruthy();
+      expect(effort.type).toBe("string");
+      expect(effort.default).toBe("default");
+      expect(effort.enum).toEqual([
+        "default",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+      ]);
+      expect(effort.description).toBe(
+        `%configuration.${purpose}ReasoningEffort.description%`,
+      );
+      expect(effort.order).toBe(order);
+      expect(effort.enumDescriptions).toHaveLength(6);
+      // 三个用途共享同一组 enumDescriptions，不新增重复文案。
+      expect(effort.enumDescriptions).toEqual(
+        properties["markdownBilingualSync.translationReasoningEffort"]
+          .enumDescriptions,
+      );
+      for (const description of effort.enumDescriptions ?? []) {
+        expect(description).toMatch(
+          /^%configuration\.reasoningEffort\.enumDescription\.(default|low|medium|high|xhigh|max)%$/,
+        );
+      }
+    }
+
+    // 预算默认 order 13 保持不变；token 预算与原生 effort 是两个独立设置。
+    expect(properties["markdownBilingualSync.thinkingStrength"].order).toBe(13);
+    const strength =
+      nlsEn["configuration.thinkingStrength.description"] ?? "";
+    expect(strength).toMatch(/token budget/i);
+    expect(strength).toMatch(/not the model reasoning effort/i);
+    expect(
+      nlsZh["configuration.thinkingStrength.description"] ?? "",
+    ).toMatch(/token 预算/);
+
+    // Chat Completions 使用顶层 flat reasoning_effort，不发送 Responses 的 reasoning 对象。
+    for (const purpose of ["translation", "brief", "review"] as const) {
+      const effortDescription =
+        nlsEn[`configuration.${purpose}ReasoningEffort.description`] ?? "";
+      expect(effortDescription).toMatch(/reasoning_effort/);
+      expect(effortDescription).toMatch(/Chat Completions/);
+      expect(effortDescription).toMatch(/Responses API/);
+      expect(
+        nlsZh[`configuration.${purpose}ReasoningEffort.description`] ?? "",
+      ).toMatch(/reasoning_effort/);
+    }
+  });
+
+  it("contributes the thinking verification command with localized titles", () => {
+    const verify = manifest.contributes.commands.find(
+      (command) =>
+        command.command === "markdownBilingualSync.verifyThinking",
+    );
+    expect(verify, "verifyThinking command").toBeTruthy();
+    expect(verify?.title).toBe("%command.verifyThinking.title%");
+    expect(verify?.category).toBe("%command.category%");
+    expect(nlsEn["command.verifyThinking.title"]).toBe(
+      "Verify Thinking Mode",
+    );
+    expect(nlsZh["command.verifyThinking.title"]).toBe("验证思考模式");
   });
 
   it("provides Chinese translations for the localized brand fields", () => {

@@ -431,6 +431,55 @@ class Page {
     }
   }
 
+  /** Export stays visible, unobstructed and actionable at narrow editor widths. */
+  async verifyExportAction(): Promise<void> {
+    const selector = ".pv-toolbar-actions button:has(.codicon-export)";
+    const metrics = await this.evaluate<{ width: number; visible: boolean; hit: boolean; disabled: boolean }>(`(() => {
+      const button = document.querySelector(".pv-toolbar-actions button:has(.codicon-export)");
+      if (!button) return { width: innerWidth, visible: false, hit: false, disabled: true };
+      const rect = button.getBoundingClientRect();
+      const style = getComputedStyle(button);
+      const center = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+      return { width: innerWidth, disabled: button.disabled,
+        visible: rect.width > 0 && rect.height > 0 && rect.left >= 0 && rect.right <= innerWidth + 1 && rect.top >= 0 && rect.bottom <= innerHeight && style.visibility !== "hidden" && style.display !== "none",
+        hit: Boolean(center && button.contains(center)) };
+    })()`);
+    if (!metrics.visible || !metrics.hit || metrics.disabled) {
+      throw new Error(`Export action regression: ${JSON.stringify(metrics)}`);
+    }
+    const before = await this.evaluate<number>(`(window.__mbsMessages || []).filter((message) => message.type === "export").length`);
+    await this.pointerClick(selector);
+    await this.waitFor(`(window.__mbsMessages || []).filter((message) => message.type === "export").length > ${before}`);
+    await this.dismissToasts();
+  }
+
+  /** Inherited terms precede document cards, are read-only, and can be hidden. */
+  async verifyScopedGlossary(): Promise<void> {
+    const state = await this.evaluate<{ scopes: string[]; hasEditor: boolean; beforeDocument: boolean; termsPresent: boolean }>(`(() => {
+      const section = document.querySelector("[data-scoped-glossary]");
+      if (!section) return { scopes: [], hasEditor: false, beforeDocument: false, termsPresent: false };
+      const documentCard = Array.from(document.querySelectorAll(".pv-term-card")).find((card) => !card.closest("[data-scoped-glossary]"));
+      return {
+        scopes: Array.from(section.querySelectorAll("[data-scope]")).map((node) => node.dataset.scope),
+        hasEditor: Boolean(section.querySelector("input, textarea, [contenteditable=true], [data-scoped-glossary-table] button")),
+        beforeDocument: Boolean(documentCard && (section.compareDocumentPosition(documentCard) & Node.DOCUMENT_POSITION_FOLLOWING)),
+        termsPresent: section.textContent.includes("Global term") && section.textContent.includes("Workspace term"),
+      };
+    })()`);
+    if (state.scopes.join(",") !== "global,workspace" || state.hasEditor || !state.beforeDocument || !state.termsPresent) {
+      throw new Error(`Scoped glossary regression: ${JSON.stringify(state)}`);
+    }
+    const cardsBefore = await this.evaluate<number>(`document.querySelectorAll(".pv-term-card").length`);
+    await this.click("[data-action=toggleScopedGlossary]");
+    await this.waitFor(`!document.querySelector("[data-scoped-glossary]")`);
+    const cardsAfter = await this.evaluate<number>(`document.querySelectorAll(".pv-term-card").length`);
+    if (cardsBefore !== cardsAfter) throw new Error("Hiding inherited terms changed document cards.");
+    await this.pointerClick(".pv-toolbar-actions button:has(.codicon-ellipsis)");
+    await this.waitFor(`document.querySelector('.menu [role="menuitem"]:has(.codicon-eye)')`);
+    await this.pointerClick('.menu [role="menuitem"]:has(.codicon-eye)');
+    await this.waitFor(`document.querySelector("[data-scoped-glossary]")`);
+  }
+
   async shot(theme: StaticTheme, state: string): Promise<ShotRecord> {
     await this.dismissToasts();
     await this.evaluate(
@@ -751,6 +800,8 @@ function report(
     `- Generated: ${new Date().toISOString()}`,
     `- Screenshots: ${records.length}`,
     `- Split scroll carryover checks: ${scrollChecks.length} passed`,
+    "- Export action: visible and pointer-clickable at 480/640/760/900/1100/1440px in all three themes",
+    "- Inherited glossary: scope order, read-only controls, and hide/show passed in all three themes",
     `- Duration: ${(durationMs / 1000).toFixed(1)}s`,
     `- Themes: ${themes.map((theme) => STATIC_THEME_NAMES[theme]).join(", ")}`,
     `- Layouts: ${layouts.join(", ")}`,
@@ -825,6 +876,8 @@ async function main(): Promise<void> {
       await page.waitFor("!document.querySelector('.pv-brief.is-open')");
       await page.click(".pv-glossary-section .pv-brief-toggle");
       await page.waitFor("document.querySelector('.pv-glossary-section.is-open')");
+      await page.verifyScopedGlossary();
+      console.log("  ✓ inherited terms ordered + read-only + hide/show");
       records.push(await page.shot(theme, "glossary"));
       console.log("  ✓ glossary");
       await page.click(".pv-term-card .pv-term-side.pv-term-source");
@@ -907,6 +960,11 @@ async function main(): Promise<void> {
       await page.setBusy(false);
 
       await page.select("columns", "bilingual");
+      for (const width of [480, 640, 760, 900, 1100, 1440]) {
+        await page.viewport(width, compactViewport.height);
+        await page.verifyExportAction();
+      }
+      console.log("  ✓ export visible + pointer-clickable (480/640/760/900/1100/1440px)");
       await page.viewport(narrowViewport.width, narrowViewport.height);
       records.push(await page.shot(theme, "narrow"));
       console.log("  ✓ narrow");

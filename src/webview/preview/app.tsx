@@ -18,6 +18,7 @@ import {
 } from "preact/hooks";
 import type { ComponentChildren, JSX } from "preact";
 import type { PreviewBlockView, PreviewModel } from "../../preview/previewModel";
+import type { PreviewScopedGlossaryView } from "../../preview/scopedGlossary";
 import type { PreviewLayout, PreviewReadonlyState } from "../../preview/layout";
 import type {
   DiffRow,
@@ -264,6 +265,8 @@ function Button(props: {
   children?: ComponentChildren;
   primary?: boolean;
   className?: string;
+  /** 稳定的 data-action 标识；供自动化回归定位核心操作。 */
+  action?: string;
   disabled?: boolean;
   title?: string;
   onClick?: (event: MouseEvent) => void;
@@ -274,6 +277,7 @@ function Button(props: {
       class={`pv-button${props.primary ? " is-primary" : ""}${
         props.className ? ` ${props.className}` : ""
       }`}
+      data-action={props.action}
       disabled={props.disabled}
       title={props.title}
       onClick={props.onClick}
@@ -289,6 +293,8 @@ function IconButton(props: {
   active?: boolean;
   disabled?: boolean;
   className?: string;
+  /** 稳定的 data-action 标识；供自动化回归定位。 */
+  action?: string;
   /** 作为菜单触发器时补 aria-haspopup / aria-expanded。 */
   menuTrigger?: boolean;
   menuOpen?: boolean;
@@ -300,6 +306,7 @@ function IconButton(props: {
       class={`pv-icon-button${props.active ? " is-active" : ""}${
         props.className ? ` ${props.className}` : ""
       }`}
+      data-action={props.action}
       title={props.title}
       aria-label={props.title}
       aria-pressed={props.active === undefined ? undefined : props.active}
@@ -1634,6 +1641,8 @@ function Toolbar(props: {
           {text.preview.toolbar.reviewMachine}
         </Button>
         <Button
+          className="pv-export-action"
+          action="export"
           disabled={locked || !model.cacheExists}
           title={model.cacheExists ? undefined : text.preview.toolbar.exportDisabledTitle}
           onClick={props.onExport}
@@ -2713,9 +2722,102 @@ function BriefFieldEditor(props: {
   );
 }
 
+/**
+ * 摘要面板中的「全局/工作区术语」只读区。
+ *
+ * 只展示 GlossaryStore 的全局与工作区条目，不提供任何编辑/保存入口；
+ * 整体可通过头部按钮隐藏（状态由宿主持久化），文档术语表仍是唯一可编辑的术语来源。
+ */
+function ScopedGlossary(props: {
+  text: UiCatalog;
+  glossary?: PreviewScopedGlossaryView;
+  visible: boolean;
+  onHide: () => void;
+}) {
+  const scoped = props.glossary;
+  const groups = [
+    {
+      scope: "global",
+      label: props.text.preview.summary.scopedGlossaryGlobal,
+      entries: scoped?.global ?? [],
+    },
+    {
+      scope: "workspace",
+      label: props.text.preview.summary.scopedGlossaryWorkspace,
+      entries: scoped?.workspace ?? [],
+    },
+  ].filter((group) => group.entries.length > 0);
+  if (!props.visible || groups.length === 0) {
+    return null;
+  }
+  const total = groups.reduce((sum, group) => sum + group.entries.length, 0);
+  return (
+    <section class="pv-brief pv-scoped-glossary" data-scoped-glossary>
+      <div class="pv-brief-head">
+        <span class="pv-scoped-glossary-title">
+          <Icon name="globe" />
+          <span class="pv-brief-title">
+            {props.text.preview.summary.scopedGlossaryTitle}
+          </span>
+          <span class="pv-brief-count">
+            {fmt(props.text.preview.summary.scopedGlossaryCount, {
+              count: total,
+            })}
+          </span>
+        </span>
+        <span class="pv-scoped-glossary-readonly">
+          {props.text.preview.summary.scopedGlossaryReadonly}
+        </span>
+        <IconButton
+          icon="eye-closed"
+          action="toggleScopedGlossary"
+          title={props.text.preview.summary.scopedGlossaryHide}
+          onClick={props.onHide}
+        />
+      </div>
+      {groups.map((group) => (
+        <div
+          key={group.scope}
+          class="pv-scoped-glossary-group"
+          data-scope={group.scope}
+        >
+          <h4 class="pv-scoped-glossary-scope">{group.label}</h4>
+          <div class="pv-scoped-glossary-table-wrap">
+            <table class="pv-scoped-glossary-table" data-scoped-glossary-table>
+              <thead>
+                <tr>
+                  <th>{props.text.preview.summary.glossaryTableSource}</th>
+                  <th>{props.text.preview.summary.glossaryTableTarget}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {group.entries.map((entry) => (
+                  <tr key={`${group.scope}:${entry.source}:${entry.target}`}>
+                    <td class="pv-scoped-glossary-source">{entry.source}</td>
+                    <td class="pv-scoped-glossary-target">{entry.target}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ))}
+      {scoped && scoped.warnings.length > 0 ? (
+        <p class="pv-summary-note is-warning">
+          {scoped.warnings.join(" · ")}
+        </p>
+      ) : null}
+    </section>
+  );
+}
+
 function SummaryPanel(props: {
   text: UiCatalog;
   summary: Summary;
+  /** 全局/工作区术语只读快照；与可编辑的文档术语表相互独立。 */
+  scopedGlossary?: PreviewScopedGlossaryView;
+  scopedGlossaryVisible: boolean;
+  onScopedGlossaryVisible: (visible: boolean) => void;
   open: boolean;
   busy: boolean;
   locked: boolean;
@@ -3024,6 +3126,12 @@ function SummaryPanel(props: {
               </div>
             ) : null}
           </div>
+          <ScopedGlossary
+            text={text}
+            glossary={props.scopedGlossary}
+            visible={props.scopedGlossaryVisible}
+            onHide={() => props.onScopedGlossaryVisible(false)}
+          />
           <div
             class={`pv-brief pv-glossary-section${
               openSection === "glossary" ? " is-open" : ""
@@ -4365,6 +4473,15 @@ export function App(props: { boot: BootData; text: UiCatalog }) {
     }
   }, [showToast, text.preview.modal.staticPreview]);
 
+  /** 切换全局/工作区术语只读区显示状态；宿主持久化后回发 state。 */
+  const setScopedGlossaryVisibility = useCallback(
+    (visible: boolean) => {
+      setHost((current) => ({ ...current, scopedGlossaryVisible: visible }));
+      sendMessage({ type: "setScopedGlossaryVisible", visible });
+    },
+    [sendMessage],
+  );
+
   const openMenu = useCallback(
     (event: MouseEvent, items: MenuEntry[], triggerId: string) => {
       event.preventDefault();
@@ -5374,6 +5491,19 @@ export function App(props: { boot: BootData; text: UiCatalog }) {
 
   const toolbarMenu = (event: MouseEvent) => {
     const items: MenuEntry[] = [
+      ...(host.scopedGlossaryVisible === false &&
+      host.model.assist.scopedGlossary &&
+      (host.model.assist.scopedGlossary.global.length > 0 ||
+        host.model.assist.scopedGlossary.workspace.length > 0)
+        ? [
+            {
+              label: text.preview.summary.scopedGlossaryShow,
+              icon: "eye",
+              onSelect: () => setScopedGlossaryVisibility(true),
+            } as MenuEntry,
+            { separator: true } as MenuEntry,
+          ]
+        : []),
       {
         label: text.preview.toolbar.importTranslation,
         icon: "cloud-download",
@@ -5575,6 +5705,9 @@ export function App(props: { boot: BootData; text: UiCatalog }) {
         <SummaryPanel
           text={text}
           summary={summary}
+          scopedGlossary={host.model.assist.scopedGlossary}
+          scopedGlossaryVisible={host.scopedGlossaryVisible !== false}
+          onScopedGlossaryVisible={setScopedGlossaryVisibility}
           open={summaryOpen}
           busy={busy}
           locked={locked}

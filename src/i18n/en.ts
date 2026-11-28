@@ -57,8 +57,47 @@ export const UI_TEXT = {
     testProgressMessage: "Sending a test request…",
     testSuccess:
       "Translation connection succeeded: {model} · {latency} ms{thinking} · Sample translation: {sample}",
-    testThinkingDisabled: " · thinking mode disabled",
-    testThinkingEnabled: " · thinking mode enabled",
+    testThinkingDisabled:
+      " · thinking requested off (evidence is in the thinking log)",
+    testThinkingEnabled:
+      " · thinking requested on (evidence is in the thinking log)",
+    verifyThinkingTitle: "Verify thinking mode",
+    verifyThinkingPlaceholder:
+      "Probe the current switch with a minimal request; nothing is cached",
+    verifyThinkingPurposeTranslation: "Translation requests",
+    verifyThinkingPurposeBrief: "Document brief",
+    verifyThinkingPurposeReview: "Review",
+    verifyThinkingPurposeAll: "All three pipelines",
+    verifyThinkingSwitchEnabled: "switch on",
+    verifyThinkingSwitchDisabled: "switch off",
+    verifyThinkingSwitchDefault: "server default",
+    verifyThinkingItemDescription: "switch: {state} · reasoning effort: {effort}",
+    verifyThinkingAllDescription:
+      "Probe translation, document brief, and review with their current switches",
+    verifyThinkingProgressTitle: "Verify thinking mode",
+    verifyThinkingProgressMessage: "Probing {purpose}…",
+    verifyThinkingRequiresOpenAI:
+      "Thinking verification is available for the OpenAI-compatible provider only. Set markdownBilingualSync.provider to openai first.",
+    verifyThinkingObserved:
+      "Thinking observed for {purpose} (model {model}, {latency} ms). The response proves thinking evidence, not that the server applied the selected effort.",
+    verifyThinkingObservedDisabled:
+      "Thinking is disabled for {purpose}, but the response contains thinking evidence (model {model}, {latency} ms). The server may ignore the switch; check the provider.",
+    verifyThinkingNotObservedEnabled:
+      "Thinking was requested for {purpose}, but the response shows no thinking evidence (model {model}, {latency} ms). The request setting cannot be confirmed.",
+    verifyThinkingNotObservedDisabled:
+      "Thinking is disabled for {purpose}; no thinking evidence was returned (model {model}, {latency} ms).",
+    verifyThinkingUnknownEnabled:
+      "The response returned no thinking metadata for {purpose} (model {model}, {latency} ms). Whether thinking was applied cannot be confirmed.",
+    verifyThinkingUnknownDisabled:
+      "Thinking is disabled for {purpose}, and the response had no thinking metadata (model {model}, {latency} ms), so server-side behavior cannot be confirmed.",
+    verifyThinkingCancelled: "Thinking verification cancelled.",
+    verifyThinkingOutputHint:
+      "Details were written to the Markdown Bilingual Sync output channel.",
+    verifyThinkingAllSummary:
+      "{count} pipelines probed. See the output channel for the requested/effective settings and observed evidence.",
+    verifyThinkingAction: "Verify thinking mode…",
+    verifyThinkingActionDescription:
+      "Probe each thinking switch with a minimal request",
     noApiKey: "No AI translation API key has been saved.",
     confirmClearApiKey: "Clear the saved AI translation API key?",
     clearApiKeyAction: "Clear key",
@@ -342,6 +381,13 @@ export const UI_TEXT = {
         "Generated with the document brief; existing entries are kept when you regenerate. A document term overrides a global/workspace term with the same source.",
       glossaryNeedsSummary:
         "Generate the document brief first to create a document glossary.",
+      scopedGlossaryTitle: "Global and workspace glossary",
+      scopedGlossaryGlobal: "Global glossary",
+      scopedGlossaryWorkspace: "Workspace glossary",
+      scopedGlossaryCount: "{count} terms",
+      scopedGlossaryReadonly: "Read-only · edit with the glossary commands",
+      scopedGlossaryHide: "Hide global and workspace terms",
+      scopedGlossaryShow: "Show global and workspace terms",
       saveGlossary: "Save glossary",
       briefAdvanced: "Translation guidance (optional)",
       briefFilled: "{count} filled",

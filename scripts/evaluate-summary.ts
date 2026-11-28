@@ -33,6 +33,11 @@ import {
   type SummaryCaseReport,
 } from "../src/evaluation/summaryReport";
 import { filterGeneratedGlossary } from "../src/glossary/generatedGlossary";
+import {
+  thinkingBudgetForStrength,
+  type ThinkingStrength,
+  type ReasoningEffort,
+} from "../src/translation/thinkingSettings";
 import { ConcurrencyLimiter } from "../src/translation/concurrency";
 import { MockTranslationProvider } from "../src/translation/mockProvider";
 import {
@@ -73,6 +78,9 @@ interface CliOptions {
   caseConcurrency: number;
   concurrency: number;
   thinking: ThinkingMode;
+  thinkingStrength: ThinkingStrength;
+  reasoningEffort: ReasoningEffort;
+  thinkingBudget?: number;
   timeoutMs: number;
   filterGenerated: boolean;
   minOccurrences: number;
@@ -92,6 +100,11 @@ Options:
   --case-concurrency <n>  Cases to evaluate in parallel (default: 4)
   --concurrency <n>       Provider request concurrency (default: MBS_CONCURRENCY or 4)
   --thinking <mode>       on | off | default (default: MBS_THINKING or default)
+  --reasoning-effort <level>
+                          default | low | medium | high | xhigh | max (MBS_REASONING_EFFORT); native reasoning_effort, not a token budget
+  --thinking-strength <level>
+                          default | low | medium | high (default: MBS_THINKING_STRENGTH or default);
+                          enabled thinking sends thinking_budget 1024/4096/16384 (advisory only)
   --timeout <ms>          Per-request timeout (default: MBS_TIMEOUT_MS or 180000)
   --min-occurrences <n>   Filter entries used fewer than n times (default: 2)
   --no-filter             Do not apply the deterministic generated-glossary filter
@@ -101,7 +114,9 @@ Options:
 
 Environment for openai provider:
   MBS_API_KEY, MBS_API_BASE_URL, MBS_API_MODEL, MBS_CONCURRENCY,
-  MBS_TIMEOUT_MS, MBS_THINKING=enabled|disabled|default
+  MBS_TIMEOUT_MS, MBS_THINKING=enabled|disabled|default,
+  MBS_THINKING_STRENGTH=default|low|medium|high,
+  MBS_REASONING_EFFORT=default|low|medium|high|xhigh|max
 `;
 
 function resolveThinking(value: unknown): ThinkingMode {
@@ -125,6 +140,30 @@ function resolveThinking(value: unknown): ThinkingMode {
     );
   }
   return "default";
+}
+
+/** 解析 --thinking-strength / MBS_THINKING_STRENGTH 的取值；未知值直接报错。 */
+function resolveThinkingStrength(value: unknown): ThinkingStrength {
+  const raw = String(value ?? process.env.MBS_THINKING_STRENGTH ?? "")
+    .trim()
+    .toLowerCase();
+  if (!raw) {
+    return "default";
+  }
+  if (raw === "default" || raw === "low" || raw === "medium" || raw === "high") {
+    return raw;
+  }
+  throw new Error(
+    `Unknown --thinking-strength value "${raw}". Use default, low, medium, or high.`,
+  );
+}
+
+/** Parse native effort independently from token budgets; reject unsupported CLI spellings. */
+function resolveReasoningEffort(value: unknown): ReasoningEffort {
+  const raw = String(value ?? process.env.MBS_REASONING_EFFORT ?? "default").trim().toLowerCase();
+  if (!raw || raw === "default") return "default";
+  if (raw === "low" || raw === "medium" || raw === "high" || raw === "xhigh" || raw === "max") return raw;
+  throw new Error("Unknown --reasoning-effort value. Use default, low, medium, high, xhigh, or max.");
 }
 
 function numberOption(
@@ -162,6 +201,8 @@ function parseCli(): CliOptions | undefined {
       "case-concurrency": { type: "string" },
       concurrency: { type: "string" },
       thinking: { type: "string" },
+      "thinking-strength": { type: "string" },
+      "reasoning-effort": { type: "string" },
       timeout: { type: "string" },
       "min-occurrences": { type: "string" },
       "no-filter": { type: "boolean" },
@@ -178,6 +219,9 @@ function parseCli(): CliOptions | undefined {
   if (provider !== "mock" && provider !== "openai") {
     throw new Error(`Unknown provider "${provider}". Use mock or openai.`);
   }
+  const thinkingStrength = resolveThinkingStrength(values["thinking-strength"]);
+  const reasoningEffort = resolveReasoningEffort(values["reasoning-effort"]);
+  const thinkingBudget = thinkingBudgetForStrength(thinkingStrength);
   return {
     manifest: path.resolve(String(values.manifest ?? "eval/manifest.json")),
     provider,
@@ -209,6 +253,9 @@ function parseCli(): CliOptions | undefined {
       100,
     ),
     thinking: resolveThinking(values.thinking),
+    thinkingStrength,
+    reasoningEffort,
+    ...(thinkingBudget === undefined ? {} : { thinkingBudget }),
     timeoutMs: numberOption(
       values.timeout,
       envNumber("MBS_TIMEOUT_MS", 180_000),
@@ -278,6 +325,10 @@ function createProvider(options: CliOptions): ProviderBundle {
       tokenBudget: 2_000,
       timeoutMs: options.timeoutMs,
       thinking: options.thinking,
+      reasoningEffort: options.reasoningEffort,
+      ...(options.thinkingBudget === undefined
+        ? {}
+        : { thinkingBudget: options.thinkingBudget }),
     }),
     limiter: new ConcurrencyLimiter(() => options.concurrency),
     onResponse: (info) => {
@@ -508,6 +559,9 @@ async function main(): Promise<void> {
         : "Deterministic filtering was disabled; raw and filtered metrics are identical.",
       "Summary generation has no automatic retry; each case is a single provider request.",
       "Human review is required: automatic metrics cannot decide whether a term is worth keeping.",
+      options.provider === "openai"
+        ? `Requested thinking mode: ${options.thinking}; native effort: ${options.reasoningEffort}; budget strength: ${options.thinkingStrength}; thinking_budget: ${options.thinkingBudget ?? "not sent"}.`
+        : "Thinking settings do not apply to the mock provider.",
       ...(systemPromptOverride
         ? [
             `System prompt override: ${path.relative(process.cwd(), options.systemPromptFile ?? "")}`,
@@ -559,6 +613,11 @@ async function main(): Promise<void> {
   console.log(
     `Wall time: ${(wallDurationMs / 1000).toFixed(1)}s; case time: ${(totalCaseDurationMs / 1000).toFixed(1)}s; case concurrency: ${options.caseConcurrency}`,
   );
+  if (options.provider === "openai") {
+    console.log(
+      `Requested thinking: ${options.thinking}; native effort: ${options.reasoningEffort}; budget strength: ${options.thinkingStrength}; thinking_budget: ${options.thinkingBudget ?? "not sent"}`,
+    );
+  }
 }
 
 main().catch((error) => {

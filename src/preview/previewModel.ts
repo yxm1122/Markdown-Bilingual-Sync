@@ -36,6 +36,10 @@ import { isDeletedMarker } from "../cache/deletedMarker";
 import type { SummaryLocks } from "../translation/summaryLocks";
 import type { TranslationBrief } from "../translation/types";
 import {
+  normalizePreviewScopedGlossary,
+  type PreviewScopedGlossaryView,
+} from "./scopedGlossary";
+import {
   isUserAnnotationActive,
   isUserAnnotationPending,
   type AnnotationRecord,
@@ -186,6 +190,13 @@ export interface PreviewAssistView {
   summaryContext: boolean;
   /** 摘要面板信息；没有摘要时仍有 canGenerate。 */
   summary: PreviewSummaryView;
+  /**
+   * 全局/工作区术语表的只读快照。
+   *
+   * 只用于展示，绝不并入 `summary.glossaryText` 的保存 payload；
+   * 缺省/空数组表示没有可展示的条目，摘要面板不渲染只读区。
+   */
+  scopedGlossary?: PreviewScopedGlossaryView;
 }
 
 /** 一次预览渲染所需的全部数据；由 PreviewManager 在每次刷新时重建。 */
@@ -957,22 +968,30 @@ export function buildPreviewModel(input: PreviewModelInput): PreviewModel {
     targetLanguage: input.targetLanguage,
     providerLabel: input.providerLabel,
     cacheExists,
-    assist: input.assist ?? {
-      stableTranslation: true,
-      summaryContext: true,
-      summary: {
-        text: "",
-        stale: false,
-        tokens: 0,
-        brief: {},
-        briefTokens: 0,
-        briefFilledCount: 0,
-        locks: {},
-        canGenerate: false,
-        glossaryText: "",
-        glossaryCount: 0,
-      },
-    },
+    assist: input.assist
+      ? {
+          ...input.assist,
+          scopedGlossary: normalizePreviewScopedGlossary(
+            input.assist.scopedGlossary,
+          ),
+        }
+      : {
+          stableTranslation: true,
+          summaryContext: true,
+          summary: {
+            text: "",
+            stale: false,
+            tokens: 0,
+            brief: {},
+            briefTokens: 0,
+            briefFilledCount: 0,
+            locks: {},
+            canGenerate: false,
+            glossaryText: "",
+            glossaryCount: 0,
+          },
+          scopedGlossary: normalizePreviewScopedGlossary(undefined),
+        },
     blocks,
     sourceFootnotesHtml: sourceRendered.footnoteHtml,
     targetFootnotesHtml: targetRendered.footnoteHtml,

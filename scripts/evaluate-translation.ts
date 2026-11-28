@@ -33,6 +33,11 @@ import type {
 } from "../src/translation/types";
 import { MockTranslationProvider } from "../src/translation/mockProvider";
 import { OpenAITranslationProvider } from "../src/translation/openaiProvider";
+import {
+  thinkingBudgetForStrength,
+  type ThinkingStrength,
+  type ReasoningEffort,
+} from "../src/translation/thinkingSettings";
 
 interface EvalCaseRef {
   id: string;
@@ -62,6 +67,9 @@ interface CliOptions {
   caseConcurrency: number;
   concurrency: number;
   thinking: ThinkingMode;
+  thinkingStrength: ThinkingStrength;
+  reasoningEffort: ReasoningEffort;
+  thinkingBudget?: number;
   batchSize: number;
   tokenBudget: number;
   timeoutMs: number;
@@ -82,6 +90,11 @@ Options:
   --case-concurrency <n>  Cases to evaluate in parallel (default: 4)
   --concurrency <n>       Provider request concurrency (default: MBS_CONCURRENCY or 8)
   --thinking <mode>       on | off | default (default: MBS_THINKING or disabled env)
+  --reasoning-effort <level>
+                          default | low | medium | high | xhigh | max (MBS_REASONING_EFFORT); native reasoning_effort, not a token budget
+  --thinking-strength <level>
+                          default | low | medium | high (default: MBS_THINKING_STRENGTH or default);
+                          enabled thinking sends thinking_budget 1024/4096/16384 (advisory only)
   --disable-thinking      Alias for --thinking off (enable_thinking:false)
   --enable-thinking       Alias for --thinking on (enable_thinking:true)
   --batch-size <n>        Max blocks per provider request (default: MBS_BATCH_SIZE or 50)
@@ -92,7 +105,9 @@ Options:
 Environment for openai provider:
   MBS_API_KEY, MBS_API_BASE_URL, MBS_API_MODEL, MBS_BATCH_SIZE,
   MBS_BATCH_TOKEN_BUDGET, MBS_TIMEOUT_MS, MBS_CONCURRENCY,
-  MBS_THINKING=enabled|disabled|default, MBS_DISABLE_THINKING=1 (legacy)
+  MBS_THINKING=enabled|disabled|default, MBS_DISABLE_THINKING=1 (legacy),
+  MBS_THINKING_STRENGTH=default|low|medium|high,
+  MBS_REASONING_EFFORT=default|low|medium|high|xhigh|max
 `;
 
 /** 解析 --thinking / MBS_THINKING 的取值；未知值直接报错。 */
@@ -143,6 +158,30 @@ function resolveThinking(
   return process.env.MBS_DISABLE_THINKING === "1" ? "disabled" : "default";
 }
 
+/** 解析 --thinking-strength / MBS_THINKING_STRENGTH 的取值；未知值直接报错。 */
+function resolveThinkingStrength(value: unknown): ThinkingStrength {
+  const raw = String(value ?? process.env.MBS_THINKING_STRENGTH ?? "")
+    .trim()
+    .toLowerCase();
+  if (!raw) {
+    return "default";
+  }
+  if (raw === "default" || raw === "low" || raw === "medium" || raw === "high") {
+    return raw;
+  }
+  throw new Error(
+    `Unknown --thinking-strength value "${raw}". Use default, low, medium, or high.`,
+  );
+}
+
+/** Parse native effort independently from token budgets; reject unsupported CLI spellings. */
+function resolveReasoningEffort(value: unknown): ReasoningEffort {
+  const raw = String(value ?? process.env.MBS_REASONING_EFFORT ?? "default").trim().toLowerCase();
+  if (!raw || raw === "default") return "default";
+  if (raw === "low" || raw === "medium" || raw === "high" || raw === "xhigh" || raw === "max") return raw;
+  throw new Error("Unknown --reasoning-effort value. Use default, low, medium, high, xhigh, or max.");
+}
+
 function numberOption(
   value: unknown,
   fallback: number,
@@ -181,6 +220,8 @@ function parseCli(): CliOptions | undefined {
       "case-concurrency": { type: "string" },
       concurrency: { type: "string" },
       thinking: { type: "string" },
+      "thinking-strength": { type: "string" },
+      "reasoning-effort": { type: "string" },
       "disable-thinking": { type: "boolean" },
       "enable-thinking": { type: "boolean" },
       "batch-size": { type: "string" },
@@ -203,6 +244,9 @@ function parseCli(): CliOptions | undefined {
     values["disable-thinking"] === true,
     values["enable-thinking"] === true,
   );
+  const thinkingStrength = resolveThinkingStrength(values["thinking-strength"]);
+  const reasoningEffort = resolveReasoningEffort(values["reasoning-effort"]);
+  const thinkingBudget = thinkingBudgetForStrength(thinkingStrength);
   return {
     manifest: path.resolve(String(values.manifest ?? "eval/manifest.json")),
     provider,
@@ -239,6 +283,9 @@ function parseCli(): CliOptions | undefined {
       100,
     ),
     thinking,
+    thinkingStrength,
+    reasoningEffort,
+    ...(thinkingBudget === undefined ? {} : { thinkingBudget }),
     batchSize: numberOption(
       values["batch-size"],
       envNumber("MBS_BATCH_SIZE", 50),
@@ -310,6 +357,10 @@ function createProvider(options: CliOptions): {
       tokenBudget: options.tokenBudget,
       timeoutMs: options.timeoutMs,
       thinking: options.thinking,
+      reasoningEffort: options.reasoningEffort,
+      ...(options.thinkingBudget === undefined
+        ? {}
+        : { thinkingBudget: options.thinkingBudget }),
     }),
     limiter: new ConcurrencyLimiter(() => options.concurrency),
     onResponse: (info) => {
@@ -564,7 +615,7 @@ async function main(): Promise<void> {
         ? ["Candidates were read from --candidate-dir; no provider was called."]
         : []),
       usesProvider
-        ? `Thinking mode: ${options.thinking} (enabled sends enable_thinking:true, disabled sends false, default omits it).`
+        ? `Requested thinking mode: ${options.thinking}; native effort: ${options.reasoningEffort}; budget strength: ${options.thinkingStrength} (enabled sends enable_thinking:true plus thinking_budget ${options.thinkingBudget ?? "not sent"}, disabled sends false, default omits both).`
         : "Thinking/concurrency settings do not apply to this run.",
       ...(providerInfo?.diagnostics
         ? [
@@ -603,7 +654,7 @@ async function main(): Promise<void> {
   );
   if (usesProvider && providerInfo?.diagnostics) {
     console.log(
-      `Thinking: ${options.thinking}; reasoning responses: ${providerInfo.diagnostics.reasoningResponses}/${providerInfo.diagnostics.responseCount}`,
+      `Requested thinking: ${options.thinking}; native effort: ${options.reasoningEffort}; budget strength: ${options.thinkingStrength}; thinking_budget: ${options.thinkingBudget ?? "not sent"}; reasoning responses: ${providerInfo.diagnostics.reasoningResponses}/${providerInfo.diagnostics.responseCount}`,
     );
     console.log(
       `Automatic retries: ${providerInfo.diagnostics.retryEvents} event(s)${

@@ -52,6 +52,26 @@ import {
   type OpenAIProviderConfig,
 } from "./translation/openaiProvider";
 import {
+  THINKING_PURPOSES,
+  resolveLegacyThinkingMode,
+  resolveReasoningEfforts,
+  resolveThinkingSettings,
+  type ReasoningEffort,
+  type ThinkingPurpose,
+  type ThinkingSettings,
+} from "./translation/thinkingSettings";
+import type {
+  ThinkingMode,
+  ThinkingVerificationResult,
+} from "./translation/types";
+import {
+  classifyThinkingVerification,
+  formatThinkingLogLine,
+  classifyThinkingVerifyFailure,
+  formatThinkingVerifyLine,
+  thinkingVerificationNeedsWarning,
+} from "./util/thinkingDiagnosticsLog";
+import {
   TranslationProviderRouter,
   type ProviderKind,
 } from "./translation/providerRouter";
@@ -191,6 +211,83 @@ function getTranslationConcurrency(): number {
 }
 
 /**
+ * 读取某个配置键的显式值（任意作用域）；用户从未设置时返回 undefined。
+ * 用于区分“默认值”和“用户显式选择”，保证旧设置只在真正显式配置时参与兼容。
+ */
+function explicitConfigValue<T>(
+  config: vscode.WorkspaceConfiguration,
+  key: string,
+): T | undefined {
+  const inspected = config.inspect<T>(key);
+  if (!inspected) {
+    return undefined;
+  }
+  for (const value of [
+    inspected.globalValue,
+    inspected.workspaceValue,
+    inspected.workspaceFolderValue,
+  ]) {
+    if (value !== undefined) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * 把旧思考配置解析为显式模式；未显式设置时返回 undefined，不覆盖新默认值。
+ * 旧 apiThinkingMode 优先；否则 apiDisableThinking=true 等价于 disabled。
+ */
+function legacyThinkingMode(
+  config: vscode.WorkspaceConfiguration,
+): ThinkingMode | undefined {
+  return resolveLegacyThinkingMode({
+    apiThinkingMode: explicitConfigValue<string>(config, "apiThinkingMode"),
+    apiDisableThinking: explicitConfigValue<boolean>(
+      config,
+      "apiDisableThinking",
+    ),
+  });
+}
+
+/**
+ * 读取三个思考管线与强度；verifyThinking 命令复用同一路径，保证探测的是真实设置。
+ */
+function readThinkingSettings(
+  config: vscode.WorkspaceConfiguration,
+): ThinkingSettings {
+  return resolveThinkingSettings({
+    explicitSwitches: {
+      translation: explicitConfigValue<boolean>(config, "translationThinking"),
+      brief: explicitConfigValue<boolean>(config, "briefThinking"),
+      review: explicitConfigValue<boolean>(config, "reviewThinking"),
+    },
+    legacyMode: legacyThinkingMode(config),
+    strength: config.get<string>("thinkingStrength", "default"),
+  });
+}
+
+/**
+ * 读取三个用途各自的原生思考挡位；显式值优先，缺省时才回退旧统一 reasoningEffort。
+ * verifyThinking 命令复用同一路径，保证列表展示的就是请求实际会使用的挡位。
+ */
+function readReasoningEfforts(
+  config: vscode.WorkspaceConfiguration,
+): Record<ThinkingPurpose, ReasoningEffort> {
+  return resolveReasoningEfforts({
+    explicitByPurpose: {
+      translation: explicitConfigValue<string>(
+        config,
+        "translationReasoningEffort",
+      ),
+      brief: explicitConfigValue<string>(config, "briefReasoningEffort"),
+      review: explicitConfigValue<string>(config, "reviewReasoningEffort"),
+    },
+    legacyEffort: explicitConfigValue<string>(config, "reasoningEffort"),
+  });
+}
+
+/**
  * 组装 OpenAI 兼容 Provider 配置。
  * 每次翻译调用都会重新读取配置与 SecretStorage，保证修改设置后无需重载窗口。
  * API Key 优先读取 OpenAI 专用键，缺失时回退到旧版共用键。
@@ -204,11 +301,8 @@ async function loadOpenAIConfig(
 ): Promise<OpenAIProviderConfig> {
   const config = vscode.workspace.getConfiguration("markdownBilingualSync");
   const model = String(config.get<string>("apiModel", "gpt-4o-mini"));
-  const rawThinking = String(config.get<string>("apiThinkingMode", "default"));
-  const thinking =
-    rawThinking === "enabled" || rawThinking === "disabled"
-      ? rawThinking
-      : "default";
+  // 三个开关相互独立：显式值优先，其次旧配置兼容，最后用默认（翻译关、简报/审校开）。
+  const thinking = readThinkingSettings(config);
   return {
     baseUrl: String(
       config.get<string>("apiBaseUrl", "https://api.openai.com/v1"),
@@ -217,11 +311,12 @@ async function loadOpenAIConfig(
     batchSize: Number(config.get<number>("apiBatchSize", 50)),
     tokenBudget: Number(config.get<number>("apiBatchTokenBudget", 2_000)),
     timeoutMs: Number(config.get<number>("apiTimeoutMs", 120_000)),
-    thinking,
-    // 旧开关只在新的三态设置为 default 时作为兼容回退。
-    disableThinking:
-      thinking === "default" &&
-      config.get<boolean>("apiDisableThinking", false) === true,
+    thinkingByPurpose: thinking.modes,
+    // 原生 effort 按用途独立解析：显式值优先，缺省才回退旧统一值。
+    reasoningEffortByPurpose: readReasoningEfforts(config),
+    ...(thinking.budget === undefined
+      ? {}
+      : { thinkingBudget: thinking.budget }),
     apiKey: await readApiKeyWithLegacyFallback(context, OPENAI_API_KEY_SECRET),
   };
 }
@@ -371,6 +466,12 @@ export function activate(context: vscode.ExtensionContext): void {
   const openAIProvider = new OpenAITranslationProvider({
     getConfig: () => loadOpenAIConfig(context),
     limiter: translationLimiter,
+    onResponse: (info) => {
+      // 正常请求只写白名单诊断：枚举/布尔/计数；不含提示词、思考正文、原始 usage 或密钥。
+      output.appendLine(
+        `[${new Date().toISOString()}] ${formatThinkingLogLine(info.thinking)}`,
+      );
+    },
   });
   const genericHttpProvider = new GenericHttpTranslationProvider({
     getConfig: () => loadGenericHttpConfig(context),
@@ -1386,7 +1487,7 @@ export function activate(context: vscode.ExtensionContext): void {
       }
       // endpoint 由 Provider 返回（自定义 HTTP 会对 Key 脱敏）；日志不包含 SecretStorage 中的 Key。
       output.appendLine(
-        `[${new Date().toISOString()}] connection test ok: model=${result.model}, latency=${result.latencyMs}ms, thinking=${result.thinkingMode}, endpoint=${result.endpoint}, sample=${JSON.stringify(result.sample)}`,
+        `[${new Date().toISOString()}] connection test ok: model=${result.model}, latency=${result.latencyMs}ms, thinking=${result.thinkingMode}${result.thinkingBudget === undefined ? "" : `, thinking_budget=${result.thinkingBudget}`}, endpoint=${result.endpoint}, sample=${JSON.stringify(result.sample)}`,
       );
       void vscode.window.showInformationMessage(
         formatText(UI_TEXT.extension.testSuccess, {
@@ -1404,6 +1505,211 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
   );
 
+  // ---- 思考验证与诊断日志 ----
+
+  /** verifyThinking 用途显示名（日志仍使用稳定 purpose id）。 */
+  const thinkingPurposeLabel = (purpose: ThinkingPurpose): string => {
+    switch (purpose) {
+      case "translation":
+        return UI_TEXT.extension.verifyThinkingPurposeTranslation;
+      case "brief":
+        return UI_TEXT.extension.verifyThinkingPurposeBrief;
+      default:
+        return UI_TEXT.extension.verifyThinkingPurposeReview;
+    }
+  };
+
+  /** 思考开关状态显示名。 */
+  const thinkingSwitchLabel = (mode: ThinkingMode): string =>
+    mode === "enabled"
+      ? UI_TEXT.extension.verifyThinkingSwitchEnabled
+      : mode === "disabled"
+        ? UI_TEXT.extension.verifyThinkingSwitchDisabled
+        : UI_TEXT.extension.verifyThinkingSwitchDefault;
+
+  /**
+   * 把验证结论转成用户文案。
+   * 诊断诚实性：观测到思考不等于服务端执行了所选 effort；缺少元数据一律不能确认。
+   */
+  const describeThinkingVerification = (
+    purpose: ThinkingPurpose,
+    result: ThinkingVerificationResult,
+    verdict: ReturnType<typeof classifyThinkingVerification>,
+  ): string => {
+    const values = {
+      purpose: thinkingPurposeLabel(purpose),
+      model: result.model,
+      latency: result.latencyMs,
+    };
+    switch (verdict) {
+      case "observed-disabled":
+        return formatText(
+          UI_TEXT.extension.verifyThinkingObservedDisabled,
+          values,
+        );
+      case "observed-enabled":
+        return formatText(UI_TEXT.extension.verifyThinkingObserved, values);
+      case "not-observed-enabled":
+        return formatText(
+          UI_TEXT.extension.verifyThinkingNotObservedEnabled,
+          values,
+        );
+      case "not-observed-disabled":
+        return formatText(
+          UI_TEXT.extension.verifyThinkingNotObservedDisabled,
+          values,
+        );
+      case "unknown-enabled":
+        return formatText(
+          UI_TEXT.extension.verifyThinkingUnknownEnabled,
+          values,
+        );
+      default:
+        return formatText(
+          UI_TEXT.extension.verifyThinkingUnknownDisabled,
+          values,
+        );
+    }
+  };
+
+  // 验证思考模式：用真实开关与各用途 reasoningEffort 发最小探测请求；不读文档、不写缓存。
+  register("markdownBilingualSync.verifyThinking", () =>
+    handleErrors(async () => {
+      // 先打开输出通道，用户能立即看到探测日志与失败分类。
+      output.show(true);
+      if (getProviderKind() !== "openai") {
+        void vscode.window.showWarningMessage(
+          UI_TEXT.extension.verifyThinkingRequiresOpenAI,
+        );
+        return;
+      }
+      const config = vscode.workspace.getConfiguration("markdownBilingualSync");
+      const thinking = readThinkingSettings(config);
+      const effortByPurpose = readReasoningEfforts(config);
+      const items: Array<
+        vscode.QuickPickItem & { purpose: ThinkingPurpose | "all" }
+      > = THINKING_PURPOSES.map((purpose) => ({
+        label: thinkingPurposeLabel(purpose),
+        description: formatText(
+          UI_TEXT.extension.verifyThinkingItemDescription,
+          {
+            state: thinkingSwitchLabel(thinking.modes[purpose]),
+            effort: effortByPurpose[purpose],
+          },
+        ),
+        purpose,
+      }));
+      items.push({
+        label: UI_TEXT.extension.verifyThinkingPurposeAll,
+        description: UI_TEXT.extension.verifyThinkingAllDescription,
+        purpose: "all",
+      });
+      const picked = await vscode.window.showQuickPick(items, {
+        title: UI_TEXT.extension.verifyThinkingTitle,
+        placeHolder: UI_TEXT.extension.verifyThinkingPlaceholder,
+        ignoreFocusOut: true,
+      });
+      if (!picked) {
+        return;
+      }
+      const purposes: ThinkingPurpose[] =
+        picked.purpose === "all" ? [...THINKING_PURPOSES] : [picked.purpose];
+      const results = await vscode.window.withProgress(
+        {
+          location: vscode.ProgressLocation.Notification,
+          title: UI_TEXT.extension.verifyThinkingProgressTitle,
+          cancellable: true,
+        },
+        async (
+          progress,
+          token,
+        ): Promise<
+          Array<{ purpose: ThinkingPurpose; result: ThinkingVerificationResult }>
+        > => {
+          const controller = new AbortController();
+          const cancellation = token.onCancellationRequested(() =>
+            controller.abort(),
+          );
+          try {
+            // 命令刚打开就被取消时不再发起任何探测请求。
+            if (token.isCancellationRequested) {
+              controller.abort();
+              return [];
+            }
+            const collected: Array<{
+              purpose: ThinkingPurpose;
+              result: ThinkingVerificationResult;
+            }> = [];
+            for (const purpose of purposes) {
+              progress.report({
+                message: formatText(
+                  UI_TEXT.extension.verifyThinkingProgressMessage,
+                  { purpose: thinkingPurposeLabel(purpose) },
+                ),
+              });
+              try {
+                const result = await openAIProvider.verifyThinking(
+                  purpose,
+                  controller.signal,
+                );
+                collected.push({ purpose, result });
+              } catch (error) {
+                if (controller.signal.aborted) {
+                  return [];
+                }
+                // 失败即停止（鉴权失败不应继续消耗调用）；日志只写固定分类。
+                output.appendLine(
+                  `[${new Date().toISOString()}] [thinking-verify] purpose=${purpose} failed: category=${classifyThinkingVerifyFailure(error)}`,
+                );
+                throw error;
+              }
+            }
+            return collected;
+          } finally {
+            cancellation.dispose();
+          }
+        },
+      );
+      if (results.length === 0) {
+        output.appendLine(
+          `[${new Date().toISOString()}] [thinking-verify] cancelled by user`,
+        );
+        void vscode.window.showInformationMessage(
+          UI_TEXT.extension.verifyThinkingCancelled,
+        );
+        return;
+      }
+      const messages: string[] = [];
+      let warning = false;
+      for (const { purpose, result } of results) {
+        const verdict = classifyThinkingVerification(result.diagnostics);
+        // 输出通道只写稳定 id、脱敏 endpoint 与白名单诊断 JSON。
+        output.appendLine(
+          `[${new Date().toISOString()}] ${formatThinkingVerifyLine(result)}`,
+        );
+        output.appendLine(
+          `[${new Date().toISOString()}] ${formatThinkingLogLine(result.diagnostics)}`,
+        );
+        messages.push(
+          describeThinkingVerification(purpose, result, verdict),
+        );
+        warning = warning || thinkingVerificationNeedsWarning(verdict);
+      }
+      messages.push(UI_TEXT.extension.verifyThinkingOutputHint);
+      if (results.length > 1) {
+        messages.push(
+          formatText(UI_TEXT.extension.verifyThinkingAllSummary, {
+            count: results.length,
+          }),
+        );
+      }
+      if (warning) {
+        void vscode.window.showWarningMessage(messages.join("\n"));
+      } else {
+        void vscode.window.showInformationMessage(messages.join("\n"));
+      }
+    }),
+  );
   // 清除 API Key：需二次确认；三个键（OpenAI/HTTP/旧共用）存在任意一个即全部删除。
   register("markdownBilingualSync.clearApiKey", () =>
     handleErrors(async () => {
@@ -1471,6 +1777,15 @@ export function activate(context: vscode.ExtensionContext): void {
           run: async () => {
             await vscode.commands.executeCommand(
               "markdownBilingualSync.testApiConnection",
+            );
+          },
+        },
+        {
+          label: UI_TEXT.extension.verifyThinkingAction,
+          description: UI_TEXT.extension.verifyThinkingActionDescription,
+          run: async () => {
+            await vscode.commands.executeCommand(
+              "markdownBilingualSync.verifyThinking",
             );
           },
         },
