@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.3] - 2026-11-28
+
+### Added
+
+- Split thinking into independent switches for translation, document brief generation, and review; translation stays off by default while brief generation and review default to on.
+- Add native `reasoning_effort` selectors for translation, brief generation, and review (`default`, `low`, `medium`, `high`, `xhigh`, `max`) for the OpenAI-compatible provider. The shared thinking token budget is unchanged and remains a separate `thinking_budget` setting.
+- Add a **Verify Thinking Mode** command and `[thinking]` output diagnostics that separate the requested switches and effort from the evidence in the response (`observed`, `not-observed`, or `unknown`). Logs include counts only, never credentials, prompts, or reasoning text.
+- Write JSONC guidance and copyable examples into global and workspace glossary files; opening an existing glossary adds the guidance without changing its entries.
+
+### Changed
+
+- Show non-empty global and workspace glossary terms in the bilingual preview above the document glossary, read-only and ordered by scope, with a persisted hide and restore control.
+- Remove the legacy unified thinking mode setting from the Settings UI; explicit values already present in `settings.json` still act as a fallback.
+- Treat the official `api.openai.com` endpoint as unsupported for the vendor thinking fields while still allowing an explicitly selected native reasoning effort.
+
+### Fixed
+
+- Keep the export action visible, unobstructed, and clickable at narrow editor widths.
+- Preserve glossary headers, user comments, BOMs, and wrapper fields when merging; normalize duplicate or escaped `entries` keys so the written file takes effect, and reject unclosed block comments instead of silently swallowing the rest of the file.
+- Let thinking verification use the configured request timeout instead of the 30-second connection-test limit, and redact the model and endpoint metadata.
 ## [0.17.2] - 2026-11-28
 
 ### Added

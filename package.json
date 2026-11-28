@@ -2,7 +2,7 @@
   "name": "markdown-bilingual-sync",
   "displayName": "%displayName%",
   "description": "%description%",
-  "version": "0.17.2",
+  "version": "0.17.3",
   "publisher": "yxm1122",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -181,6 +181,12 @@
         "title": "%command.testApiConnection.title%",
         "category": "%command.category%",
         "icon": "$(debug-disconnect)"
+      },
+      {
+        "command": "markdownBilingualSync.verifyThinking",
+        "title": "%command.verifyThinking.title%",
+        "category": "%command.category%",
+        "icon": "$(beaker)"
       },
       {
         "command": "markdownBilingualSync.clearApiKey",
@@ -578,6 +584,9 @@
           "command": "markdownBilingualSync.batchOperations"
         },
         {
+          "command": "markdownBilingualSync.verifyThinking"
+        },
+        {
           "command": "markdownBilingualSync.syncFile",
           "when": "markdownBilingualSync.previewActive || activeWebviewPanelId == markdownBilingualSync.preview"
         },
@@ -788,30 +797,6 @@
           "description": "%configuration.apiModel.description%",
           "order": 3
         },
-        "markdownBilingualSync.apiThinkingMode": {
-          "type": "string",
-          "scope": "application",
-          "enum": [
-            "default",
-            "enabled",
-            "disabled"
-          ],
-          "enumDescriptions": [
-            "%configuration.apiThinkingMode.enumDescription.default%",
-            "%configuration.apiThinkingMode.enumDescription.enabled%",
-            "%configuration.apiThinkingMode.enumDescription.disabled%"
-          ],
-          "default": "default",
-          "description": "%configuration.apiThinkingMode.description%",
-          "order": 4
-        },
-        "markdownBilingualSync.apiDisableThinking": {
-          "type": "boolean",
-          "scope": "application",
-          "default": false,
-          "description": "%configuration.apiDisableThinking.description%",
-          "order": 5
-        },
         "markdownBilingualSync.apiBatchSize": {
           "type": "number",
           "scope": "application",
@@ -847,6 +832,115 @@
           "maximum": 600000,
           "description": "%configuration.apiTimeoutMs.description%",
           "order": 9
+        },
+        "markdownBilingualSync.translationThinking": {
+          "type": "boolean",
+          "scope": "application",
+          "default": false,
+          "description": "%configuration.translationThinking.description%",
+          "order": 10
+        },
+        "markdownBilingualSync.briefThinking": {
+          "type": "boolean",
+          "scope": "application",
+          "default": true,
+          "description": "%configuration.briefThinking.description%",
+          "order": 11
+        },
+        "markdownBilingualSync.reviewThinking": {
+          "type": "boolean",
+          "scope": "application",
+          "default": true,
+          "description": "%configuration.reviewThinking.description%",
+          "order": 12
+        },
+        "markdownBilingualSync.thinkingStrength": {
+          "type": "string",
+          "scope": "application",
+          "enum": [
+            "default",
+            "low",
+            "medium",
+            "high"
+          ],
+          "enumDescriptions": [
+            "%configuration.thinkingStrength.enumDescription.default%",
+            "%configuration.thinkingStrength.enumDescription.low%",
+            "%configuration.thinkingStrength.enumDescription.medium%",
+            "%configuration.thinkingStrength.enumDescription.high%"
+          ],
+          "default": "default",
+          "description": "%configuration.thinkingStrength.description%",
+          "order": 13
+        },
+        "markdownBilingualSync.translationReasoningEffort": {
+          "type": "string",
+          "scope": "application",
+          "enum": [
+            "default",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "enumDescriptions": [
+            "%configuration.reasoningEffort.enumDescription.default%",
+            "%configuration.reasoningEffort.enumDescription.low%",
+            "%configuration.reasoningEffort.enumDescription.medium%",
+            "%configuration.reasoningEffort.enumDescription.high%",
+            "%configuration.reasoningEffort.enumDescription.xhigh%",
+            "%configuration.reasoningEffort.enumDescription.max%"
+          ],
+          "default": "default",
+          "description": "%configuration.translationReasoningEffort.description%",
+          "order": 14
+        },
+        "markdownBilingualSync.briefReasoningEffort": {
+          "type": "string",
+          "scope": "application",
+          "enum": [
+            "default",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "enumDescriptions": [
+            "%configuration.reasoningEffort.enumDescription.default%",
+            "%configuration.reasoningEffort.enumDescription.low%",
+            "%configuration.reasoningEffort.enumDescription.medium%",
+            "%configuration.reasoningEffort.enumDescription.high%",
+            "%configuration.reasoningEffort.enumDescription.xhigh%",
+            "%configuration.reasoningEffort.enumDescription.max%"
+          ],
+          "default": "default",
+          "description": "%configuration.briefReasoningEffort.description%",
+          "order": 15
+        },
+        "markdownBilingualSync.reviewReasoningEffort": {
+          "type": "string",
+          "scope": "application",
+          "enum": [
+            "default",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "enumDescriptions": [
+            "%configuration.reasoningEffort.enumDescription.default%",
+            "%configuration.reasoningEffort.enumDescription.low%",
+            "%configuration.reasoningEffort.enumDescription.medium%",
+            "%configuration.reasoningEffort.enumDescription.high%",
+            "%configuration.reasoningEffort.enumDescription.xhigh%",
+            "%configuration.reasoningEffort.enumDescription.max%"
+          ],
+          "default": "default",
+          "description": "%configuration.reviewReasoningEffort.description%",
+          "order": 16
         },
         "markdownBilingualSync.httpEndpoint": {
           "type": "string",
@@ -934,14 +1028,14 @@
           "scope": "application",
           "default": true,
           "description": "%configuration.stableTranslation.description%",
-          "order": 10
+          "order": 34
         },
         "markdownBilingualSync.summaryContext": {
           "type": "boolean",
           "scope": "application",
           "default": true,
           "description": "%configuration.summaryContext.description%",
-          "order": 11
+          "order": 35
         }
       }
     }
