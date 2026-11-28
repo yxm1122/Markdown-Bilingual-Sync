@@ -111,7 +111,8 @@ export function checkDocumentConsistency(input: {
     if (!aligned.translatable || !aligned.cache) {
       continue;
     }
-    if (aligned.status === "deleted") {
+    // 不翻译块使用当前原文，不能把缓存中保留的旧译文备份作为质检/重译目标。
+    if (aligned.status === "deleted" || aligned.cache.anchor.noTranslate === true) {
       continue;
     }
     if (aligned.human) {

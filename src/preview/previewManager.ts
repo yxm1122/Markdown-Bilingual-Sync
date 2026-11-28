@@ -1408,6 +1408,10 @@ class PreviewPanelSession implements vscode.Disposable {
       typeof message.sourceHash === "string" ? message.sourceHash : undefined;
     const cacheId =
       typeof message.cacheId === "string" ? message.cacheId : undefined;
+    const cacheDst =
+      typeof message.cacheDst === "string" ? message.cacheDst : undefined;
+    const noTranslateValue =
+      typeof message.noTranslate === "boolean" ? message.noTranslate : undefined;
     const standaloneId =
       typeof message.standaloneId === "string"
         ? message.standaloneId
@@ -1778,6 +1782,11 @@ class PreviewPanelSession implements vscode.Disposable {
           await vscode.commands.executeCommand(
             "workbench.view.extension.markdownBilingualSyncTasks",
           );
+          break;
+        case "setNoTranslate":
+          if (blockIndex !== undefined && blockIndex >= 0 && noTranslateValue !== undefined && sourceHash) {
+            await this.setNoTranslate(blockIndex, noTranslateValue, { sourceHash, cacheId, cacheDst });
+          }
           break;
         case "markSynced":
           if (blockIndex !== undefined) {
@@ -4243,6 +4252,36 @@ class PreviewPanelSession implements vscode.Disposable {
           completed: 1,
           total: 1,
         };
+      },
+    });
+  }
+
+  /** 三点菜单的可逆不翻译标记；排队前后均验证源文与缓存基线。 */
+  private async setNoTranslate(
+    blockIndex: number,
+    noTranslate: boolean,
+    expected: { sourceHash: string; cacheId?: string; cacheDst?: string },
+  ): Promise<void> {
+    await this.ready;
+    if (this.disposed) return;
+    const view = this.lastModel?.blocks.find(block => block.blockIndex === blockIndex && !block.standaloneTargetId && !block.pendingInsertId);
+    if (!view?.canToggleNoTranslate || view.sourceDeleted || view.sourcePending) return;
+    if (view.sourceHash !== expected.sourceHash) {
+      throw new Error(tError("sync.sourceUpdatedRefresh"));
+    }
+    if ((expected.cacheId !== undefined && view.cacheId !== expected.cacheId) ||
+        (expected.cacheDst !== undefined && view.cacheDst !== expected.cacheDst)) {
+      throw new Error(tError("sync.translationChangedRefresh"));
+    }
+    const guard = { sourceHash: expected.sourceHash, cacheId: expected.cacheId ?? view.cacheId, cacheDst: expected.cacheDst ?? view.cacheDst };
+    this.enqueueTask({
+      operation: "noTranslate",
+      target: { scope: "block", blockKey: view.key },
+      run: async ({ signal }) => {
+        if (signal.aborted) throw new CancelledError();
+        await this.syncService.setBlockNoTranslate(this.sourceUri, blockIndex, noTranslate, guard);
+        await this.update();
+        return { status: "success", phase: noTranslate ? UI_TEXT.preview.actions.markNoTranslate : UI_TEXT.preview.actions.cancelNoTranslate, completed: 1, total: 1 };
       },
     });
   }

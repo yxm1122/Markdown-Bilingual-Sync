@@ -287,8 +287,19 @@ function collectEntries(
     let content: string;
     let mode: BlockAnchor["mode"];
     let src: string;
+    /** 标记块要原样保留的 dst（含有手改译文的证据）；其他分支按内容重新计算。 */
+    let preservedDst: string | undefined;
+    let noTranslate: true | undefined;
 
-    if (cached?.anchor.mode === "deleted") {
+    if (cached?.anchor.noTranslate === true) {
+      // “不翻译”标记优先级最高（包括删除墓碑备份）：正文、mode、src、dst 一律原样
+      // 保留，不写原文覆盖备份，也不重算 dst（否则会抹掉手改译文的证据）。
+      content = cached.block.raw;
+      mode = cached.anchor.mode;
+      src = cached.anchor.src;
+      preservedDst = cached.anchor.dst;
+      noTranslate = true;
+    } else if (cached?.anchor.mode === "deleted") {
       // 墓碑必须保留：否则下次同步会把用户明确删除的块重新翻译出来。
       content = cached.block.raw;
       mode = "deleted";
@@ -321,8 +332,9 @@ function collectEntries(
       id,
       kind: source.kind,
       src,
-      dst: blockHash(source.kind, content),
+      dst: preservedDst ?? blockHash(source.kind, content),
       mode,
+      ...(noTranslate ? { noTranslate } : {}),
     };
     entries.push({ anchor, content });
   }
@@ -571,6 +583,11 @@ export async function syncDocument(options: SyncOptions): Promise<SyncResult> {
       continue;
     }
     const cached = aligned.cache;
+    // “标记为不翻译”的块永不送给 Provider：文档级重译、批量选择、解锁人工、过期重译
+    // 与批注拉起都不能覆盖该标记，缓存中的旧译文/墓碑保持为取消后的恢复备份。
+    if (cached?.anchor.noTranslate === true) {
+      continue;
+    }
     const cacheIsCopy = cached?.anchor.mode === "copy";
     const cacheIsDeleted = cached?.anchor.mode === "deleted";
     const sourceAnnotations =
@@ -703,8 +720,12 @@ export async function syncDocument(options: SyncOptions): Promise<SyncResult> {
       }
       return {
         ...entry,
-        // dst 以重新解析的结果为准，保证与块实际哈希严格一致。
-        anchor: { ...entry.anchor, dst: parsed.hash },
+        // 标记“不翻译”的块原样保留 dst（含手改译文的证据）；其余块以重新解析的
+        // 结果为准，保证与块实际哈希严格一致。
+        anchor: {
+          ...entry.anchor,
+          dst: entry.anchor.noTranslate === true ? entry.anchor.dst : parsed.hash,
+        },
       };
     });
 

@@ -76,6 +76,14 @@ export type OutboundMessage =
   | { type: "undoDeleteSourceBlock"; blockIndex: number }
   | { type: "deleteTargetBlock"; blockIndex: number }
   | { type: "undoDeleteTargetBlock"; blockIndex: number }
+  | {
+      type: "setNoTranslate";
+      blockIndex: number;
+      noTranslate: boolean;
+      sourceHash?: string;
+      cacheId?: string;
+      cacheDst?: string;
+    }
   | { type: "retranslateBlock"; blockIndex: number }
   | { type: "retranslateBlocks"; blocks: BlockSelection[] }
   | { type: "reviewBlocks"; blocks: BlockSelection[] }

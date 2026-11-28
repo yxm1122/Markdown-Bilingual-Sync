@@ -3,7 +3,8 @@ import { describe, expect, it } from "vitest";
 import { parseCacheDocument } from "../src/markdown/anchors";
 import { createMarkdownRuntime } from "../src/markdown/markdown";
 import { parseMarkdownDocument } from "../src/markdown/segmenter";
-import { serializeAnchor } from "../src/markdown/anchors";
+import { parseAnchorLine, serializeAnchor } from "../src/markdown/anchors";
+import type { BlockAnchor } from "../src/markdown/types";
 import { translate } from "./helpers";
 
 function anchorText(id: string, index: number): string {
@@ -89,5 +90,52 @@ describe("parseCacheDocument", () => {
     expect(cache.blocks[0].anchor.id).toBe("same");
     expect(cache.untracked.length).toBeGreaterThan(0);
     expect(cache.warnings.join("\n")).toContain("重复的锚点 id");
+  });
+});
+describe("noTranslate anchor flag", () => {
+  const base: BlockAnchor = {
+    id: "abc",
+    kind: "paragraph",
+    src: "aaa",
+    dst: "bbb",
+    mode: "auto",
+  };
+
+  it("serializes only true and round-trips through parse", () => {
+    expect(serializeAnchor(base)).not.toContain("noTranslate");
+    expect(serializeAnchor({ ...base, noTranslate: false })).not.toContain(
+      "noTranslate",
+    );
+
+    const text = serializeAnchor({ ...base, noTranslate: true });
+    expect(text).toContain('"noTranslate":true');
+    const parsed = parseAnchorLine(text);
+    expect(parsed).toMatchObject({ id: "abc", mode: "auto", noTranslate: true });
+    expect(serializeAnchor(parsed!)).toBe(text);
+  });
+
+  it("ignores illegal flag types but keeps the valid anchor", () => {
+    const badValues: unknown[] = ["yes", 1, 0, false, null, [], {}];
+    for (const bad of badValues) {
+      const line =
+        "<!-- mbs:" +
+        JSON.stringify({ ...base, noTranslate: bad }) +
+        " -->";
+      const parsed = parseAnchorLine(line);
+      expect(parsed).not.toBeNull();
+      expect(parsed!.noTranslate).toBeUndefined();
+    }
+  });
+
+  it("keeps an anchor with an illegal flag tracked in the cache", () => {
+    const line =
+      "<!-- mbs:" +
+      JSON.stringify({ ...base, noTranslate: "true" }) +
+      " -->";
+    const cache = parseCacheDocument(line + "\n\nHello.\n", createMarkdownRuntime());
+    expect(cache.blocks).toHaveLength(1);
+    expect(cache.untracked).toHaveLength(0);
+    expect(cache.warnings).toHaveLength(0);
+    expect(cache.blocks[0].anchor.noTranslate).toBeUndefined();
   });
 });

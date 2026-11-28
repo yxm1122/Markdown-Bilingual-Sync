@@ -103,7 +103,7 @@ Click or drag across blocks to select them (Shift-click for a range), then retra
 
 - **Agent-managed briefs and glossaries.** Five native Language Model Tools let Copilot / VS Code agents read, create, and update document briefs, document glossaries, and global/workspace glossaries. Writes are confirmed, refresh open previews, and override generation locks by default while keeping the locks set.
 - Export to a language-suffixed file in the same folder, after confirming a split diff.
-- Structural problems are reported before export or retranslation. The cache write is rejected when the model returns a system prompt, an echoed request, or untranslated source text. Missing inline code or glossary targets trigger one corrective retry first.
+- Structural problems are reported before export or retranslation. The cache write is rejected when the model returns a system prompt, an echoed request, or untranslated source text. Missing protected content such as inline code triggers one corrective retry. Glossary requirements are still sent with the initial request, but missing glossary targets no longer trigger automatic retries.
 - **Any Markdown-like language ID.** Works with the standard Markdown language ID and with environment-specific IDs such as `skill` from Qoder; the file content stays Markdown.
 - **Swappable translation service.** OpenAI-compatible endpoints or any custom HTTP service, with built-in presets for common providers. API keys are stored only in VS Code SecretStorage.
 - Full localization of the extension: English is the source language, Chinese is loaded when VS Code's display language is `zh-cn`, and the command and settings manifests switch with it.
@@ -184,10 +184,6 @@ The build output is `artifacts/vsix/markdown-bilingual-sync.vsix`, which you can
 
 ### Block Status and Cache Markers
 
-![Block state model: untranslated, translated, stale, translation locked, locked with an updated source, and deleted; side notes cover copied blocks, target-only blocks, and staged source edits](docs/assets/readme/block-states.png)
-
-*Block state model: automatic writes never overwrite locked translations; saving the source only marks stale.*
-
 > Automatic writes never overwrite a locked translation. Saving the source only marks blocks stale; it never calls the translation API.
 
 Cache anchors (`<!-- mbs:... -->`) have five modes:
@@ -200,14 +196,17 @@ Cache anchors (`<!-- mbs:... -->`) have five modes:
 | `target` | Standalone translation blocks | A translation with no matching source, always shown as a locked translation. Produced when a normal translation's source is deleted. |
 | `deleted` | Normal blocks | Translation deletion marker; the content is an `mbs-deleted` marker with a backup. Excluded from sync and export. |
 
-Block statuses after alignment: `untranslated`, `copy-pending`, `translated`, `stale`, `human`, `human-stale`, `copy`, `copy-stale`, `deleted`. There are also three staged states: source pending insert, source pending delete, and translation pending generation.
+Each block's three-dot menu offers **Mark as no-translate / Cancel no-translate**. This uses an extra `noTranslate:true` flag, not a sixth mode. While enabled, the translation pane and exports use the current source verbatim, and sync/retranslate/back-translate cannot overwrite it. Previous translations, locks, and baselines remain in the cache and return when unmarked; a previously untranslated block returns to pending translation. The flag survives reopening the preview, and source edits continue to show/export the latest source without a translation API request.
+
+Block statuses after alignment: `untranslated`, `copy-pending`, `translated`, `stale`, `human`, `human-stale`, `copy`, `copy-stale`, `deleted`, `skipped`. There are also three staged states: source pending insert, source pending delete, and translation pending generation.
 
 | Operation | Cache | Source | Description |
 | --- | --- | --- | --- |
-| Sync / retranslate stale / retranslate all | Writes `auto` or `copy` | Unchanged | Skips `human`, `deleted`, and normal `copy` blocks; keeps successful batches on failure |
+| Sync / retranslate stale / retranslate all | Writes `auto` or `copy` | Unchanged | Skips no-translate blocks, `human`, `deleted`, and normal `copy` blocks; keeps successful batches on failure |
 | Retranslate this block | Writes `auto` | Unchanged | Falls back to a full-file sync when there is no cache; on a `deleted` block it restores the translation |
 | Edit/save translation | Writes `human` | Unchanged | Validates the source hash, cache ID, and baseline text before saving |
 | Mark synchronized | Writes `human` | Unchanged | Accepts the current source and locks the block |
+| Mark/unmark do not translate | Adds/removes `noTranslate:true` | Unchanged | Shows/exports current source; preserves the previous translation for restoration; makes no translation API call |
 | Delete translation / undo delete | Writes or removes `deleted` | Unchanged | Keeps a backup when a translation exists; writes an empty marker otherwise |
 | Insert translation | Writes `target` | Unchanged | Goes straight into export; can be turned into `human` after back-translating a source |
 | Delete standalone translation | Removes the anchor | Unchanged | Cannot be undone |

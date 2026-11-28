@@ -140,6 +140,11 @@ function deriveStatus(
       stale: false,
     };
   }
+  // “不翻译”是用户显式标记，优先级最高（包括删除墓碑这种备份）：展示永远取当前原文，
+  // 因此既不继承 human 保护语义，也不报告过期，防止任何批量重译把标记冲掉。
+  if (cached.anchor.noTranslate === true) {
+    return { status: "skipped", human: false, stale: false };
+  }
   // 只有 src 记录了当前原文哈希，才能认为译文与原文同步。
   const stale = cached.anchor.src !== source.hash;
   // 删除墓碑是用户的显式决策，即使原文已变更也不重新翻译。

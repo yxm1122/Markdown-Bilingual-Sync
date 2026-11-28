@@ -26,6 +26,11 @@ import {
 } from "./batching";
 import type { RequestLimiter } from "./concurrency";
 import {
+  parseRetryAfterMs,
+  resolveRetryDelayMs,
+  waitForRetry,
+} from "./retry";
+import {
   hasTranslationBrief,
   hasTranslationContext,
   MAX_BRIEF_FIELD_CHARS,
@@ -68,7 +73,6 @@ import { tError } from "../i18n/errors";
 import { UI_TEXT } from "../i18n";
 import {
   containsTerm,
-  findMissingGlossaryTerms,
 } from "../util/glossaryMatch";
 import {
   findMissingProtectedTokens,
@@ -100,14 +104,13 @@ export type OpenAIRetryReason =
   | "http"
   | "validation"
   | "protected"
-  | "glossary"
   | "review-parse";
 
 /** 自动重试诊断信息；评估工具用它统计重试频率与原因。 */
 export interface OpenAIRetryInfo {
-  /** 本次重试同时覆盖的原因（受保护片段与术语缺失可能合并为一次请求）。 */
+  /** 本次重试的触发原因；每次重试只对应一类问题。 */
   reasons: readonly OpenAIRetryReason[];
-  /** 即将发出的尝试序号（1 基，首次请求为 1）。 */
+  /** 实际发出的尝试序号（1 基，首次请求为 1）；仅在 fetch 真正发起后上报。 */
   attempt: number;
   /** 翻译批次或审校分片的条目数；其他请求可能省略。 */
   batchSize?: number;
@@ -144,7 +147,7 @@ export interface OpenAIProviderOptions {
     hasReasoning: boolean;
     usage?: unknown;
   }) => void;
-  /** 每次自动重试前的诊断回调；不会影响翻译结果。 */
+  /** 重试的 fetch 真正发起后的诊断回调；退避/排队期间取消不计数，异常不影响翻译结果。 */
   onRetry?: (info: OpenAIRetryInfo) => void;
 }
 
@@ -455,6 +458,7 @@ class ProviderRequestError extends Error {
    * @param retryable 是否值得原样重试（超时、429、5xx 等）。
    * @param retryWithHint 是否在重试时追加 RETRY_HINT（结构/未翻译校验失败）。
    * @param detail 具体但脱敏的诊断原因；只放错误分类、计数与已脱敏摘要。
+   * @param retryAfter Retry-After 响应头原文；仅供重试等待解析，不进入错误文本。
    */
   constructor(
     message: string,
@@ -462,6 +466,7 @@ class ProviderRequestError extends Error {
     readonly retryWithHint = false,
     readonly status?: number,
     readonly detail?: string,
+    readonly retryAfter?: string,
   ) {
     super(message);
     this.name = "OpenAIProviderError";
@@ -716,6 +721,7 @@ function createHttpError(
   status: number,
   body: string,
   apiKey: string,
+  retryAfter?: string | null,
 ): ProviderRequestError {
   const detail = extractRemoteError(body, apiKey);
   const hint =
@@ -742,6 +748,7 @@ function createHttpError(
     false,
     status,
     describeHttpFailure(status),
+    retryAfter ?? undefined,
   );
 }
 
@@ -1361,59 +1368,6 @@ export function selectGlossary(
   return selected;
 }
 
-/**
- * 找出本批次中源文出现但译文未使用目标词的术语。
- *
- * 只检查与批次文本相关的术语；两边都先去掉受保护 Markdown，避免代码或 URL 里的
- * 英文触发误报。返回去重后的条目，供一次带明确提示的重试使用。
- */
-function findMissingGlossary(
-  request: TranslationRequest,
-  requested: readonly TranslationItem[],
-  result: readonly TranslationResultItem[],
-): GlossaryEntry[] {
-  const glossary = selectGlossary(request.glossary, requested);
-  if (glossary.length === 0 || result.length === 0) {
-    return [];
-  }
-  const sources = new Map(
-    requested.map((entry) => [
-      entry.id,
-      stripProtectedForGlossary(entry.text),
-    ]),
-  );
-  const missing = new Map<string, GlossaryEntry>();
-  for (const entry of result) {
-    const source = sources.get(entry.id);
-    if (!source) {
-      continue;
-    }
-    for (const term of findMissingGlossaryTerms(
-      source,
-      entry.text,
-      glossary,
-    )) {
-      missing.set(`${term.source}\u0000${term.target}`, term);
-    }
-  }
-  return [...missing.values()];
-}
-
-/** 构造术语重试提示，明确列出上一次缺失的源词与目标词；JSON 形式避免注入。 */
-function formatGlossaryHint(entries: readonly GlossaryEntry[]): string {
-  const shown = entries.slice(0, MAX_PROMPT_HINT_ITEMS).map((entry) => ({
-    source: entry.source,
-    target: entry.target,
-  }));
-  const suffix =
-    entries.length > shown.length
-      ? ` (showing ${shown.length} of ${entries.length})`
-      : "";
-  return `The previous response did not use these required glossary targets${suffix}: ${JSON.stringify(
-    shown,
-  )}. Use the exact target text in the next response.`;
-}
-
 /** 找出本批次中被模型改写或移除的受保护 Markdown 片段。 */
 function findMissingProtected(
   requested: readonly TranslationItem[],
@@ -1560,35 +1514,9 @@ function summarizeValidationRetryDetail(
 }
 
 /**
- * 可取消的等待：ms<=0 立即完成；signal 触发时清除定时器并以“翻译已取消”拒绝。
- * 监听器只注册一次并在完成时移除，避免泄漏。
- */
-function delay(milliseconds: number, signal?: AbortSignal): Promise<void> {
-  if (milliseconds <= 0) {
-    return Promise.resolve();
-  }
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(new Error(tError("common.translationCancelled")));
-      return;
-    }
-    let timer: ReturnType<typeof setTimeout>;
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(new Error(tError("common.translationCancelled")));
-    };
-    timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, milliseconds);
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
-/**
  * 构造 Chat Completions 请求体：system 提示 + user 消息中的 JSON 数据。
- * 术语按当前批次筛选；strictHint 为 true 时追加通用重试提示，extraHint 来自
- * 上一次响应的具体问题（例如缺失的术语）。不写日志、不做 I/O。纯函数。
+ * 术语按当前批次筛选并写入首次请求；strictHint 为 true 时追加通用重试提示，
+ * extraHint 来自上一次响应的具体问题（例如缺失的受保护片段）。不写日志、不做 I/O。纯函数。
  */
 function buildRequestBody(
   config: OpenAIProviderConfig,
@@ -1741,7 +1669,7 @@ export class OpenAITranslationProvider implements TranslationProvider {
    * 分批翻译并增量交付。
    *
    * 并发模型：先按 token 预算/块数规划批次，再启动 min(批次数, limiter.limit) 个 worker
-   * 共享递增下标取下一批；每个请求再经 limiter.run 获取全局并发槽。
+   * 共享递增下标取下一批；每个物理请求（含重试）单独获取全局并发槽，退避不占槽。
    *
    * 失败与取消：
    * - 任一批次最终失败会置 stopped，未开始的批次不再发出，已交付结果保留；
@@ -1795,15 +1723,12 @@ export class OpenAITranslationProvider implements TranslationProvider {
         }
         const batch = batches[index];
         try {
-          const batchResults = await this.runLimited(
-            () =>
-              this.requestBatch(
-                endpoint,
-                config,
-                request,
-                batch,
-                signal,
-              ),
+          // 限流槽位按每次物理请求在 requestOnce 内获取，退避等待不占用全局槽。
+          const batchResults = await this.requestBatch(
+            endpoint,
+            config,
+            request,
+            batch,
             signal,
           );
           if (signal?.aborted) {
@@ -1833,49 +1758,76 @@ export class OpenAITranslationProvider implements TranslationProvider {
     return results;
   }
 
-  /** 调用 Chat Completions 并返回助手文本；审校等非翻译请求共用超时/限流/脱敏。 */
+  /**
+   * 调用 Chat Completions 并返回助手文本；审校等非翻译请求共用限流/超时/脱敏。
+   *
+   * 超时口径：先排队取得全局槽位，拿到槽位并复查 signal 后才创建 timeout；
+   * 槽位覆盖 fetch+response.text，排队期间取消不会创建定时器或发送请求。
+   * pendingRetry 只在 fetch 实际发起后上报一次（排队/退避期间取消不计数）。
+   */
   private async postChatContent(
     endpoint: string,
     config: OpenAIProviderConfig,
     body: string,
     signal?: AbortSignal,
+    pendingRetry?: OpenAIRetryInfo,
+    notifyRetry?: (info: OpenAIRetryInfo) => void,
   ): Promise<string> {
-    const controller = new AbortController();
     let timedOut = false;
-    const timeout = setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, config.timeoutMs);
-    const onAbort = () => controller.abort();
-    signal?.addEventListener("abort", onAbort, { once: true });
-    if (signal?.aborted) {
-      controller.abort();
-    }
+    let controller: AbortController | undefined;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const onAbort = () => controller?.abort();
     try {
-      const response = await this.runLimited(
-        () =>
-          this.fetchImpl(endpoint, {
-            method: "POST",
-            headers: {
-              Accept: "application/json",
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${config.apiKey}`,
-            },
-            body,
-            signal: controller.signal,
-          }),
+      const { ok, status, responseText, retryAfter } = await this.runLimited(
+        async () => {
+          // 拿到槽位后复查取消：排队期间取消既不建 timeout 也不发 fetch。
+          if (signal?.aborted) {
+            throw new Error(tError("common.translationCancelled"));
+          }
+          controller = new AbortController();
+          const activeController = controller;
+          timeout = setTimeout(() => {
+            timedOut = true;
+            activeController.abort();
+          }, config.timeoutMs);
+          signal?.addEventListener("abort", onAbort, { once: true });
+          const response = await this.dispatchFetch(
+            pendingRetry,
+            notifyRetry,
+            () =>
+              this.fetchImpl(endpoint, {
+                method: "POST",
+                headers: {
+                  Accept: "application/json",
+                  "Content-Type": "application/json",
+                  Authorization: "Bearer " + config.apiKey,
+                },
+                body,
+                signal: activeController.signal,
+              }),
+          );
+          return {
+            ok: response.ok,
+            status: response.status,
+            retryAfter: response.headers.get("Retry-After") ?? undefined,
+            responseText: await response.text(),
+          };
+        },
         signal,
       );
-      const responseText = await response.text();
-      if (!response.ok) {
-        throw createHttpError(response.status, responseText, config.apiKey);
+      if (!ok) {
+        throw createHttpError(status, responseText, config.apiKey, retryAfter);
       }
       this.notifyResponse(responseText);
       const content = extractAssistantContent(responseText).trim();
       if (!content) {
+        // 空助手内容属于可纠错的结构问题：审校可带严格提示重试一次。
         throw new ProviderRequestError(
           tError("translation.reviewEmpty"),
           false,
+          true,
+          undefined,
+          "empty assistant content",
         );
       }
       return content;
@@ -1890,7 +1842,7 @@ export class OpenAITranslationProvider implements TranslationProvider {
           true,
           false,
           undefined,
-          `timeout after ${seconds}s`,
+          "timeout after " + seconds + "s",
         );
       }
       if (error instanceof ProviderRequestError) {
@@ -1905,10 +1857,12 @@ export class OpenAITranslationProvider implements TranslationProvider {
         true,
         false,
         undefined,
-        `network error: ${sanitizeRemoteMessage(safeMessage, 160)}`,
+        "network error: " + sanitizeRemoteMessage(safeMessage, 160),
       );
     } finally {
-      clearTimeout(timeout);
+      if (timeout !== undefined) {
+        clearTimeout(timeout);
+      }
       signal?.removeEventListener("abort", onAbort);
     }
   }
@@ -1930,6 +1884,7 @@ export class OpenAITranslationProvider implements TranslationProvider {
     const config = normalizeConfig(await this.options.getConfig());
     const endpoint = resolveChatCompletionsUrl(config.baseUrl);
     let hint: string | undefined;
+    let pendingRetry: OpenAIRetryInfo | undefined;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const systemPrompt = [
         buildReviewSystemPrompt(
@@ -1962,13 +1917,18 @@ export class OpenAITranslationProvider implements TranslationProvider {
           },
         ],
       });
-      const content = await this.postChatContent(
-        endpoint,
-        config,
-        body,
-        signal,
-      );
+      const retryInfo = pendingRetry;
+      pendingRetry = undefined;
+      // postChatContent 也纳入纠错捕获：空助手内容与内层解析错误都可带严格提示重试一次。
       try {
+        const content = await this.postChatContent(
+          endpoint,
+          config,
+          body,
+          signal,
+          retryInfo,
+          (info) => this.notifyRequestRetry(request, info),
+        );
         return parseReviewAnnotations(content, request);
       } catch (error) {
         if (
@@ -1977,16 +1937,13 @@ export class OpenAITranslationProvider implements TranslationProvider {
           error.retryWithHint
         ) {
           hint = REVIEW_RETRY_HINT;
-          this.notifyRequestRetry(request, {
+          pendingRetry = {
             reasons: ["review-parse"],
             attempt: attempt + 2,
             batchSize: request.items.length,
             itemIds: request.items.map((item) => item.id),
-            detail:
-              error instanceof ProviderRequestError
-                ? (error.detail ?? "invalid review response")
-                : "invalid review response",
-          });
+            detail: error.detail ?? "invalid review response",
+          };
           continue;
         }
         throw error;
@@ -2043,36 +2000,48 @@ export class OpenAITranslationProvider implements TranslationProvider {
       ],
     });
 
-    const controller = new AbortController();
     let timedOut = false;
-    const timeout = setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, config.timeoutMs);
-    const onAbort = () => controller.abort();
-    signal?.addEventListener("abort", onAbort, { once: true });
-    if (signal?.aborted) {
-      controller.abort();
-    }
+    let controller: AbortController | undefined;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const onAbort = () => controller?.abort();
 
     try {
-      const response = await this.runLimited(
-        () =>
-          this.fetchImpl(endpoint, {
-            method: "POST",
-            headers: {
-              Accept: "application/json",
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${config.apiKey}`,
-            },
-            body,
-            signal: controller.signal,
-          }),
+      const { ok, status, responseText, retryAfter } = await this.runLimited(
+        async () => {
+          // 拿到槽位后复查取消：排队期间取消既不建 timeout 也不发 fetch。
+          if (signal?.aborted) {
+            throw new Error(tError("common.translationCancelled"));
+          }
+          controller = new AbortController();
+          const activeController = controller;
+          timeout = setTimeout(() => {
+            timedOut = true;
+            activeController.abort();
+          }, config.timeoutMs);
+          signal?.addEventListener("abort", onAbort, { once: true });
+          const response = await this.dispatchFetch(undefined, undefined, () =>
+            this.fetchImpl(endpoint, {
+              method: "POST",
+              headers: {
+                Accept: "application/json",
+                "Content-Type": "application/json",
+                Authorization: "Bearer " + config.apiKey,
+              },
+              body,
+              signal: activeController.signal,
+            }),
+          );
+          return {
+            ok: response.ok,
+            status: response.status,
+            retryAfter: response.headers.get("Retry-After") ?? undefined,
+            responseText: await response.text(),
+          };
+        },
         signal,
       );
-      const responseText = await response.text();
-      if (!response.ok) {
-        throw createHttpError(response.status, responseText, config.apiKey);
+      if (!ok) {
+        throw createHttpError(status, responseText, config.apiKey, retryAfter);
       }
       this.notifyResponse(responseText);
       const content = extractAssistantContent(responseText).trim();
@@ -2100,7 +2069,7 @@ export class OpenAITranslationProvider implements TranslationProvider {
           true,
           false,
           undefined,
-          `timeout after ${seconds}s`,
+          "timeout after " + seconds + "s",
         );
       }
       if (error instanceof ProviderRequestError) {
@@ -2114,10 +2083,12 @@ export class OpenAITranslationProvider implements TranslationProvider {
         true,
         false,
         undefined,
-        `network error: ${sanitizeRemoteMessage(safeMessage, 160)}`,
+        "network error: " + sanitizeRemoteMessage(safeMessage, 160),
       );
     } finally {
-      clearTimeout(timeout);
+      if (timeout !== undefined) {
+        clearTimeout(timeout);
+      }
       signal?.removeEventListener("abort", onAbort);
     }
   }
@@ -2154,15 +2125,12 @@ export class OpenAITranslationProvider implements TranslationProvider {
     };
 
     const started = Date.now();
-    const results = await this.runLimited(
-      () =>
-        this.requestOnce(
-          endpoint,
-          { ...config, timeoutMs: Math.min(config.timeoutMs, TEST_TIMEOUT_MS) },
-          testRequest,
-          [testItem],
-          signal,
-        ),
+    // 限流槽位由 requestOnce 内部按单次请求获取，避免外层重复包一层造成嵌套死锁。
+    const results = await this.requestOnce(
+      endpoint,
+      { ...config, timeoutMs: Math.min(config.timeoutMs, TEST_TIMEOUT_MS) },
+      testRequest,
+      [testItem],
       signal,
     );
     const outputs = validateTranslationResult([testItem], results);
@@ -2199,9 +2167,36 @@ export class OpenAITranslationProvider implements TranslationProvider {
   }
 
   /**
-   * 请求一个批次并做两层有限重试：
-   * 1) HTTP/网络/超时错误：最多重试 1 次（等待 retryDelayMs，可被 signal 取消）；
+   * 发起一次 fetch，并在请求真正发出后上报一次延迟的重试诊断。
+   * 同步抛错路径同样已经调用 fetchImpl，因此仍算“已发出”。
+   */
+  private dispatchFetch(
+    pendingRetry: OpenAIRetryInfo | undefined,
+    notifyRetry: ((info: OpenAIRetryInfo) => void) | undefined,
+    dispatch: () => Promise<Response>,
+  ): Promise<Response> {
+    if (!pendingRetry || !notifyRetry) {
+      return dispatch();
+    }
+    let response: Promise<Response>;
+    try {
+      response = dispatch();
+    } catch (error) {
+      notifyRetry(pendingRetry);
+      throw error;
+    }
+    notifyRetry(pendingRetry);
+    return response;
+  }
+
+
+  /**
+   * 请求一个批次并做有限重试：
+   * 1) HTTP/网络/超时错误：最多重试 1 次；等待取 max(retryDelayMs, Retry-After)，
+   *    可被 signal 取消。重试事件只在重试的 fetch 实际发出后上报。
    * 2) 结构/未翻译/回显等校验错误：最多带严格提示重试 1 次。
+   * 3) 受保护片段缺失：最多带具体清单补试 1 次，再次缺失直接接受结果；
+   *    术语缺失不触发自动补试。
    * 任一重试耗尽后抛出原始错误；取消优先转化为“翻译已取消”。
    */
   private async requestBatch(
@@ -2214,12 +2209,14 @@ export class OpenAITranslationProvider implements TranslationProvider {
     let httpAttempt = 0;
     let hintAttempt = false;
     let protectedAttempt = false;
-    let glossaryAttempt = false;
     let extraHint: string | undefined;
     let requestAttempt = 0;
+    let pendingRetry: OpenAIRetryInfo | undefined;
     const itemIds = batch.map((item) => item.id);
     for (;;) {
       requestAttempt += 1;
+      const retryInfo = pendingRetry;
+      pendingRetry = undefined;
       let batchResults: TranslationResultItem[];
       try {
         batchResults = await this.requestOnce(
@@ -2230,6 +2227,7 @@ export class OpenAITranslationProvider implements TranslationProvider {
           signal,
           hintAttempt,
           extraHint,
+          retryInfo,
         );
       } catch (error) {
         if (signal?.aborted) {
@@ -2241,20 +2239,23 @@ export class OpenAITranslationProvider implements TranslationProvider {
           httpAttempt < 1
         ) {
           httpAttempt += 1;
-          this.notifyRequestRetry(request, {
+          // Retry-After 只延长等待，不会把本地兜底缩短；退避不占全局槽位。
+          const retryAfterMs = parseRetryAfterMs(error.retryAfter);
+          const delayMs = resolveRetryDelayMs(this.retryDelayMs, retryAfterMs);
+          pendingRetry = {
             reasons: ["http"],
             attempt: requestAttempt + 1,
             batchSize: batch.length,
             itemIds,
-            delayMs: this.retryDelayMs,
+            delayMs,
             ...(error.status !== undefined ? { status: error.status } : {}),
             detail:
               error.detail ??
               (error.status !== undefined
-                ? `HTTP ${error.status}`
+                ? "HTTP " + error.status
                 : "HTTP request failed"),
-          });
-          await delay(this.retryDelayMs, signal);
+          };
+          await waitForRetry(delayMs, signal);
           continue;
         }
         if (
@@ -2263,13 +2264,13 @@ export class OpenAITranslationProvider implements TranslationProvider {
           !hintAttempt
         ) {
           hintAttempt = true;
-          this.notifyRequestRetry(request, {
+          pendingRetry = {
             reasons: ["validation"],
             attempt: requestAttempt + 1,
             batchSize: batch.length,
             itemIds,
             detail: error.detail ?? "validation failed",
-          });
+          };
           continue;
         }
         throw error;
@@ -2286,58 +2287,30 @@ export class OpenAITranslationProvider implements TranslationProvider {
         if (!hintAttempt) {
           hintAttempt = true;
           extraHint = formatValidationHint(batch, batchResults) ?? extraHint;
-          this.notifyRequestRetry(request, {
+          pendingRetry = {
             reasons: ["validation"],
             attempt: requestAttempt + 1,
             batchSize: batch.length,
             itemIds,
             detail: summarizeValidationRetryDetail(batch, batchResults, error),
-          });
+          };
           continue;
         }
         throw error;
       }
 
-      // 受保护片段与术语缺失各触发一次带具体内容的提示重试；再次缺失时接受结果，
-      // 不因这两类问题让整批翻译失败。
-      const hints: string[] = [];
-      const retryReasons: OpenAIRetryReason[] = [];
+      // 受保护片段缺失只补试一次；术语缺失不再触发自动补试，直接接受结果。
       const missingProtected = findMissingProtected(batch, batchResults);
       if (missingProtected.length > 0 && !protectedAttempt) {
         protectedAttempt = true;
-        hints.push(formatProtectedHint(missingProtected));
-        retryReasons.push("protected");
-      }
-      const missingGlossary = findMissingGlossary(
-        request,
-        batch,
-        batchResults,
-      );
-      if (missingGlossary.length > 0 && !glossaryAttempt) {
-        glossaryAttempt = true;
-        hints.push(formatGlossaryHint(missingGlossary));
-        retryReasons.push("glossary");
-      }
-      if (hints.length > 0) {
-        extraHint = hints.join("\n");
-        const detailParts: string[] = [];
-        if (missingProtected.length > 0) {
-          detailParts.push(
-            `missing ${missingProtected.length} protected token(s)`,
-          );
-        }
-        if (missingGlossary.length > 0) {
-          detailParts.push(
-            `missing ${missingGlossary.length} glossary target(s)`,
-          );
-        }
-        this.notifyRequestRetry(request, {
-          reasons: retryReasons,
+        extraHint = formatProtectedHint(missingProtected);
+        pendingRetry = {
+          reasons: ["protected"],
           attempt: requestAttempt + 1,
           batchSize: batch.length,
           itemIds,
-          detail: detailParts.join("; "),
-        });
+          detail: "missing " + missingProtected.length + " protected token(s)",
+        };
         continue;
       }
       return batchResults;
@@ -2347,11 +2320,13 @@ export class OpenAITranslationProvider implements TranslationProvider {
   /**
    * 发送一次 Chat Completions 请求并解析结果（不重试）。
    *
-   * 取消/超时：内部 AbortController 同时响应外部 signal 与 timeoutMs；无论成功失败，
-   * finally 都会清理定时器与外部监听器。外部取消优先于超时报告。
+   * 限流/超时：先取得全局并发槽，拿到槽位并复查 signal 后才创建 timeout；
+   * 槽位覆盖 fetch+response.text，排队期间取消不会创建定时器或发送请求。
+   * pendingRetry 只在本次 fetch 实际发起后上报一次。
    *
    * @param strictHint 为 true 时在系统提示后追加严格提示。
-   * @param extraHint 上一次响应的具体问题（如缺失术语），会追加到系统提示。
+   * @param extraHint 上一次响应的具体问题（如缺失的受保护片段），会追加到系统提示。
+   * @param pendingRetry 上一次失败后待上报的重试诊断；仅在 fetch 真正发出时上报。
    * @throws ProviderRequestError（config/api 相关已脱敏）或“翻译已取消”。
    */
   private async requestOnce(
@@ -2362,34 +2337,60 @@ export class OpenAITranslationProvider implements TranslationProvider {
     signal?: AbortSignal,
     strictHint = false,
     extraHint?: string,
+    pendingRetry?: OpenAIRetryInfo,
   ): Promise<TranslationResultItem[]> {
-    const controller = new AbortController();
+    const requestBody = buildRequestBody(
+      config,
+      request,
+      batch,
+      strictHint,
+      extraHint,
+    );
     let timedOut = false;
-    const timeout = setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, config.timeoutMs);
-    const onAbort = () => controller.abort();
-    signal?.addEventListener("abort", onAbort, { once: true });
-    if (signal?.aborted) {
-      controller.abort();
-    }
+    let controller: AbortController | undefined;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const onAbort = () => controller?.abort();
 
     try {
-      const response = await this.fetchImpl(endpoint, {
-        method: "POST",
-        headers: {
-          Accept: "application/json",
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${config.apiKey}`,
+      const { ok, status, responseText, retryAfter } = await this.runLimited(
+        async () => {
+          // 拿到槽位后复查取消：排队期间取消既不建 timeout 也不发 fetch。
+          if (signal?.aborted) {
+            throw new Error(tError("common.translationCancelled"));
+          }
+          controller = new AbortController();
+          const activeController = controller;
+          timeout = setTimeout(() => {
+            timedOut = true;
+            activeController.abort();
+          }, config.timeoutMs);
+          signal?.addEventListener("abort", onAbort, { once: true });
+          const response = await this.dispatchFetch(
+            pendingRetry,
+            (info) => this.notifyRequestRetry(request, info),
+            () =>
+              this.fetchImpl(endpoint, {
+                method: "POST",
+                headers: {
+                  Accept: "application/json",
+                  "Content-Type": "application/json",
+                  Authorization: "Bearer " + config.apiKey,
+                },
+                body: requestBody,
+                signal: activeController.signal,
+              }),
+          );
+          return {
+            ok: response.ok,
+            status: response.status,
+            retryAfter: response.headers.get("Retry-After") ?? undefined,
+            responseText: await response.text(),
+          };
         },
-        body: buildRequestBody(config, request, batch, strictHint, extraHint),
-        signal: controller.signal,
-      });
-      const responseText = await response.text();
-
-      if (!response.ok) {
-        throw createHttpError(response.status, responseText, config.apiKey);
+        signal,
+      );
+      if (!ok) {
+        throw createHttpError(status, responseText, config.apiKey, retryAfter);
       }
       this.notifyResponse(responseText);
       return parseResultItems(extractAssistantContent(responseText));
@@ -2404,7 +2405,7 @@ export class OpenAITranslationProvider implements TranslationProvider {
           true,
           false,
           undefined,
-          `timeout after ${seconds}s`,
+          "timeout after " + seconds + "s",
         );
       }
       if (error instanceof ProviderRequestError) {
@@ -2418,10 +2419,12 @@ export class OpenAITranslationProvider implements TranslationProvider {
         true,
         false,
         undefined,
-        `network error: ${sanitizeRemoteMessage(safeMessage, 160)}`,
+        "network error: " + sanitizeRemoteMessage(safeMessage, 160),
       );
     } finally {
-      clearTimeout(timeout);
+      if (timeout !== undefined) {
+        clearTimeout(timeout);
+      }
       signal?.removeEventListener("abort", onAbort);
     }
   }

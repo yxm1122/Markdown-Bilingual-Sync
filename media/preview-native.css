@@ -1273,6 +1273,13 @@ textarea:focus-visible {
   font-weight: 500;
 }
 
+/* 「不翻译」块：主动跳过，用虚线下划线区分于「未翻译」错误态。 */
+.pv-block[data-status="skipped"] .pv-status strong,
+.pv-cell[data-status="skipped"] .pv-status strong {
+  text-decoration: underline dotted;
+  text-underline-offset: 3px;
+}
+
 .pv-annotation-badge {
   display: inline-flex;
   align-items: center;

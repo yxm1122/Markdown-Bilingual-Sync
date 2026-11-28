@@ -116,6 +116,13 @@ export interface BlockAnchor {
   /** 译文块内容哈希；与实际块哈希不一致说明缓存被手工改过。 */
   dst: string;
   mode: AnchorMode;
+  /**
+   * 用户显式“标记为不翻译”。
+   *
+   * 只在值为 `true` 时序列化进锚点；缺省表示正常翻译。标记只改这一个 flag，
+   * 原有的 `mode` / 正文 / `src` / `dst` 全部保留，作为取消标记后恢复旧译文的备份。
+   */
+  noTranslate?: boolean;
 }
 
 /** 缓存中的“锚点 + 块”组合。 */
@@ -178,6 +185,8 @@ export interface CacheDocument {
  *
  * `human` / `stale` 是独立标记，与 `status` 组合表达“人工 + 过期”等情形；
  * `deleted` 也视为人工决策，同步时不会重新翻译。
+ * `skipped` 是用户标记为“不翻译”的块：展示与导出取当前原文，同步不发翻译请求，
+ * 缓存保留旧内容作为恢复备份；此时 `human` / `stale` 恒为 `false`（标记优先）。
  */
 export type BlockStatus =
   | "translated"
@@ -188,7 +197,8 @@ export type BlockStatus =
   | "copy"
   | "copy-stale"
   | "copy-pending"
-  | "deleted";
+  | "deleted"
+  | "skipped";
 
 /** 一个原文块与缓存块的匹配结果。 */
 export interface AlignedBlock {

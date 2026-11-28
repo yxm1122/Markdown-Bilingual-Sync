@@ -32,6 +32,7 @@ import type { GlossaryStore } from "../glossary/glossaryStore";
 import {
   markCachedBlockSynced,
   replaceCachedBlock,
+  setCachedBlockNoTranslate,
 } from "../cache/editCache";
 import { alignDocument } from "../markdown/align";
 import { parseCacheDocument } from "../markdown/anchors";
@@ -56,7 +57,7 @@ import {
 } from "../annotations/types";
 import { createMarkdownRuntime } from "../markdown/markdown";
 import { parseMarkdownDocument } from "../markdown/segmenter";
-import type { BlockKind, CacheSummary } from "../markdown/types";
+import type { AlignedBlock, BlockKind, CacheSummary } from "../markdown/types";
 import {
   createDeletedMarker,
   parseDeletedMarker,
@@ -120,6 +121,13 @@ import { tError } from "../i18n/errors";
 
 /** 摘要是一个手动触发的单次请求；超过该输入规模时提示手动填写，避免超出模型上下文。 */
 const SUMMARY_MAX_INPUT_TOKENS = 12_000;
+
+/** 显式不翻译的块只能先取消标记，不能由旧消息/API覆盖隐藏的译文备份。 */
+function assertTranslationEnabled(aligned: AlignedBlock): void {
+  if (aligned.cache?.anchor.noTranslate) {
+    throw new Error(tError("sync.blockNoTranslate"));
+  }
+}
 const REVIEW_BATCH_SIZE = 6;
 const REVIEW_TOKEN_BUDGET = 6_000;
 const REVIEW_ITEM_OVERHEAD = 24;
@@ -747,6 +755,7 @@ export class SyncService {
     if (!aligned) {
       throw new Error(tError("common.missingSourceBlock", { index: blockIndex + 1 }));
     }
+    assertTranslationEnabled(aligned);
     if (!aligned.source.translatable) {
       throw new Error(tError("sync.blockNotTranslatable"));
     }
@@ -820,7 +829,8 @@ export class SyncService {
         currentBlock.source.hash !== aligned.source.hash ||
         currentBlock.cache?.block.raw !== reviewedTarget ||
         currentBlock.status === "deleted" ||
-        currentBlock.status === "copy"
+        currentBlock.status === "copy" ||
+        currentBlock.cache?.anchor.noTranslate === true
       ) {
         throw new Error(tError("sync.translationChangedRefresh"));
       }
@@ -911,6 +921,7 @@ export class SyncService {
         Boolean(aligned.cache) &&
         aligned.source.translatable &&
         !aligned.human &&
+        !aligned.cache?.anchor.noTranslate &&
         aligned.status !== "deleted" &&
         aligned.status !== "untranslated" &&
         Boolean(aligned.cache?.block.raw.trim()) &&
@@ -1052,7 +1063,8 @@ export class SyncService {
           aligned.cache!.block.raw !== targetTextById.get(id) ||
           aligned.status === "deleted" ||
           aligned.status === "copy" ||
-          aligned.human
+          aligned.human ||
+          aligned.cache?.anchor.noTranslate
         ) {
           continue;
         }
@@ -1686,6 +1698,7 @@ export class SyncService {
       if (!aligned) {
         throw new Error(tError("common.missingSourceBlock", { index: blockIndex + 1 }));
       }
+      assertTranslationEnabled(aligned);
       if (!aligned.source.translatable) {
         throw new Error(tError("sync.blockNotTranslatable"));
       }
@@ -1867,6 +1880,7 @@ export class SyncService {
       if (!aligned) {
         throw new Error(tError("common.missingSourceBlock", { index: blockIndex + 1 }));
       }
+      assertTranslationEnabled(aligned);
       if (!aligned.source.translatable) {
         throw new Error(tError("sync.blockNotTranslatable"));
       }
@@ -1935,6 +1949,7 @@ export class SyncService {
       if (!aligned) {
         throw new Error(tError("common.missingSourceBlock", { index: blockIndex + 1 }));
       }
+      assertTranslationEnabled(aligned);
       if (
         expected?.sourceHash &&
         aligned.source.hash !== expected.sourceHash
@@ -2037,6 +2052,7 @@ export class SyncService {
       if (!aligned?.cache || aligned.cache.anchor.mode !== "deleted") {
         return state.cacheText ?? "";
       }
+      assertTranslationEnabled(aligned);
       const backup = parseDeletedMarker(aligned.cache.block.raw);
       if (!backup || backup.none || !backup.content) {
         const entries = this.orderedCacheEntries(cache).filter(
@@ -2155,6 +2171,7 @@ export class SyncService {
     if (!aligned) {
       throw new Error(tError("common.missingSourceBlock", { index: blockIndex + 1 }));
     }
+    assertTranslationEnabled(aligned);
     if (!aligned.source.translatable) {
       throw new Error(tError("sync.blockNotTranslatable"));
     }
@@ -3401,7 +3418,7 @@ export class SyncService {
       const cache = parseCacheDocument(state.cacheText, this.md);
       const entries = this.orderedCacheEntries(cache);
       const entry = entries.find((item) => item.anchor.id === cacheId);
-      if (!entry || entry.anchor.mode === "deleted") {
+      if (!entry || entry.anchor.mode === "deleted" || entry.anchor.noTranslate) {
         return state.cacheText;
       }
       const generated = parseMarkdownDocument(generatedSourceText, this.md);
@@ -3490,7 +3507,7 @@ export class SyncService {
           continue;
         }
         const entry = entries[position];
-        if (entry.anchor.mode === "deleted" || entry.anchor.mode === "copy") {
+        if (entry.anchor.noTranslate || entry.anchor.mode === "deleted" || entry.anchor.mode === "copy") {
           entries.splice(position, 1);
           changed = true;
           continue;
@@ -3573,6 +3590,7 @@ export class SyncService {
       if (!aligned?.cache) {
         throw new Error(tError("sync.noTranslationMarkSynced"));
       }
+      assertTranslationEnabled(aligned);
       if (
         expected?.sourceHash &&
         aligned.source.hash !== expected.sourceHash
@@ -3608,6 +3626,40 @@ export class SyncService {
       this.log(
         `mark synced block ${blockIndex} of ${path.basename(sourceUri.fsPath)}`,
       );
+    });
+  }
+
+  /** 设置可逆的不翻译标记；不调用 Provider，原译文/锁定保留供取消后恢复。 */
+  async setBlockNoTranslate(
+    sourceUri: vscode.Uri,
+    blockIndex: number,
+    noTranslate: boolean,
+    expected?: { sourceHash?: string; cacheId?: string; cacheDst?: string },
+  ): Promise<void> {
+    return this.withLock(sourceUri, async () => {
+      const state = await this.loadState(sourceUri, true, tError("sync.purposeNoTranslate"));
+      const source = parseMarkdownDocument(state.sourceText, this.md);
+      const cache = parseCacheDocument(state.cacheText ?? "", this.md);
+      const alignment = alignDocument(source.blocks, cache);
+      const aligned = alignment.blocks.find(item => item.source.index === blockIndex);
+      if (!aligned) {
+        throw new Error(tError("common.missingSourceBlock", { index: blockIndex + 1 }));
+      }
+      if (expected?.sourceHash !== undefined && aligned.source.hash !== expected.sourceHash) {
+        throw new Error(tError("sync.sourceUpdatedRefresh"));
+      }
+      if (expected?.cacheId !== undefined && aligned.cache?.anchor.id !== expected.cacheId) {
+        throw new Error(tError("sync.translationChangedRefresh"));
+      }
+      if (expected?.cacheDst !== undefined && aligned.cache?.anchor.dst !== expected.cacheDst) {
+        throw new Error(tError("sync.translationChangedRefresh"));
+      }
+      const edited = setCachedBlockNoTranslate({
+        md: this.md, sourceText: state.sourceText, cacheText: state.cacheText, blockIndex, noTranslate,
+      });
+      if (!edited.changed) return;
+      await this.cacheStore.write(state.cacheUri, edited.text);
+      this.log(`set no-translate=${noTranslate} block ${blockIndex} of ${path.basename(sourceUri.fsPath)}`);
     });
   }
 

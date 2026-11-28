@@ -211,6 +211,7 @@ export const UI_TEXT = {
       "copy-stale": "待重新复制",
       "copy-pending": "待复制",
       deleted: "译文锁定",
+      skipped: "不翻译",
     },
     // 块操作、内联编辑器与只读模式的按钮/提示文案（html.ts 与注入 JSON 共同使用）。
     actions: {
@@ -239,6 +240,8 @@ export const UI_TEXT = {
       applySourceTitle: "查看差异并写回原文文件",
       backTranslate: "回译",
       backTranslateTitle: "把译文翻回原文语言，并暂存为原文修改",
+      markNoTranslate: "标记为不翻译",
+      cancelNoTranslate: "取消不翻译",
       editHint: "点击内容可编辑原始 Markdown",
       sourceEditHint: "暂存后点击“应用原文修改”写回文件",
       targetEditHint: "保存后锁定该块",
@@ -788,6 +791,7 @@ export const UI_TEXT = {
       summary: "全文摘要",
       markSynced: "标记已同步",
       deleteTranslation: "删除译文",
+      noTranslate: "不翻译",
     },
   },
   // 状态栏条目：active 使用 {tasks}/{queued}，failed 使用 {failed}。

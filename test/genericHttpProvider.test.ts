@@ -13,6 +13,7 @@ import {
   ConcurrencyLimiter,
   type RequestLimiter,
 } from "../src/translation/concurrency";
+import { MAX_TIMER_DELAY_MS } from "../src/translation/retry";
 
 const BASE_CONFIG: GenericHttpProviderConfig = {
   endpoint: "https://api.example.com/translate",
@@ -50,10 +51,14 @@ function request(items: TranslationItem[]): TranslationRequest {
   };
 }
 
-function jsonResponse(value: unknown, status = 200): Response {
+function jsonResponse(
+  value: unknown,
+  status = 200,
+  headers: Record<string, string> = {},
+): Response {
   return new Response(JSON.stringify(value), {
     status,
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...headers },
   });
 }
 
@@ -424,5 +429,380 @@ describe("GenericHttpTranslationProvider", () => {
     expect(result.endpoint).toBe("https://api.example.com/translate");
     expect(result.latencyMs).toBeGreaterThanOrEqual(0);
     expect(calls).toHaveLength(1);
+  });
+
+  it("honors a Retry-After seconds header and reports the retry only at dispatch", async () => {
+    vi.useFakeTimers();
+    try {
+      const retries: TranslationRetryInfo[] = [];
+      let attempts = 0;
+      const { provider, calls } = createProvider(
+        async () => {
+          attempts += 1;
+          return attempts === 1
+            ? jsonResponse({ error: "busy" }, 429, { "Retry-After": "2" })
+            : jsonResponse({ translation: "重试成功" });
+        },
+        {},
+        700,
+      );
+
+      const pending = provider.translate({
+        ...request([item("a", "Hello.")]),
+        onRetry: (info) => retries.push(info),
+      });
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(calls).toHaveLength(1);
+      expect(retries).toHaveLength(0);
+
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(pending).resolves.toEqual([{ id: "a", text: "重试成功" }]);
+      expect(calls).toHaveLength(2);
+      expect(retries).toHaveLength(1);
+      expect(retries[0]).toMatchObject({
+        reasons: ["http"],
+        attempt: 2,
+        batchSize: 1,
+        itemIds: ["a"],
+        status: 429,
+        delayMs: 2_000,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("honors an HTTP-date Retry-After computed from receipt time", async () => {
+    vi.useFakeTimers();
+    try {
+      const now = Date.UTC(2026, 10, 28, 5, 30, 0);
+      vi.setSystemTime(now);
+      const retries: TranslationRetryInfo[] = [];
+      let attempts = 0;
+      const { provider, calls } = createProvider(
+        async () => {
+          attempts += 1;
+          return attempts === 1
+            ? jsonResponse({ error: "busy" }, 503, {
+                "Retry-After": new Date(now + 3_000).toUTCString(),
+              })
+            : jsonResponse({ translation: "重试成功" });
+        },
+        {},
+        700,
+      );
+
+      const pending = provider.translate({
+        ...request([item("a", "Hello.")]),
+        onRetry: (info) => retries.push(info),
+      });
+      await vi.advanceTimersByTimeAsync(2_999);
+      expect(calls).toHaveLength(1);
+      expect(retries).toHaveLength(0);
+
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(pending).resolves.toEqual([{ id: "a", text: "重试成功" }]);
+      expect(calls).toHaveLength(2);
+      expect(retries).toHaveLength(1);
+      expect(retries[0]?.status).toBe(503);
+      expect(retries[0]?.delayMs).toBe(3_000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("falls back to the default backoff for an invalid Retry-After header", async () => {
+    vi.useFakeTimers();
+    try {
+      const retries: TranslationRetryInfo[] = [];
+      let attempts = 0;
+      const { provider, calls } = createProvider(
+        async () => {
+          attempts += 1;
+          return attempts === 1
+            ? jsonResponse({ error: "busy" }, 429, {
+                "Retry-After": "not-a-date",
+              })
+            : jsonResponse({ translation: "重试成功" });
+        },
+        {},
+        700,
+      );
+
+      const pending = provider.translate({
+        ...request([item("a", "Hello.")]),
+        onRetry: (info) => retries.push(info),
+      });
+      await vi.advanceTimersByTimeAsync(699);
+      expect(calls).toHaveLength(1);
+      expect(retries).toHaveLength(0);
+
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(pending).resolves.toEqual([{ id: "a", text: "重试成功" }]);
+      expect(calls).toHaveLength(2);
+      expect(retries).toHaveLength(1);
+      expect(retries[0]?.delayMs).toBe(700);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("falls back to the default backoff for an expired Retry-After date", async () => {
+    vi.useFakeTimers();
+    try {
+      const now = Date.UTC(2026, 10, 28, 5, 30, 0);
+      vi.setSystemTime(now);
+      const retries: TranslationRetryInfo[] = [];
+      let attempts = 0;
+      const { provider, calls } = createProvider(
+        async () => {
+          attempts += 1;
+          return attempts === 1
+            ? jsonResponse({ error: "busy" }, 503, {
+                "Retry-After": new Date(now - 60_000).toUTCString(),
+              })
+            : jsonResponse({ translation: "重试成功" });
+        },
+        {},
+        700,
+      );
+
+      const pending = provider.translate({
+        ...request([item("a", "Hello.")]),
+        onRetry: (info) => retries.push(info),
+      });
+      await vi.advanceTimersByTimeAsync(699);
+      expect(calls).toHaveLength(1);
+      expect(retries).toHaveLength(0);
+
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(pending).resolves.toEqual([{ id: "a", text: "重试成功" }]);
+      expect(calls).toHaveLength(2);
+      expect(retries).toHaveLength(1);
+      expect(retries[0]?.delayMs).toBe(700);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("segments an oversized Retry-After wait instead of overflowing the timer", async () => {
+    vi.useFakeTimers();
+    try {
+      const retries: TranslationRetryInfo[] = [];
+      let attempts = 0;
+      const { provider, calls } = createProvider(
+        async () => {
+          attempts += 1;
+          return attempts === 1
+            ? jsonResponse({ error: "busy" }, 429, {
+                "Retry-After": "3000000",
+              })
+            : jsonResponse({ translation: "重试成功" });
+        },
+        {},
+        700,
+      );
+
+      const pending = provider.translate({
+        ...request([item("a", "Hello.")]),
+        onRetry: (info) => retries.push(info),
+      });
+      await vi.advanceTimersByTimeAsync(MAX_TIMER_DELAY_MS);
+      expect(calls).toHaveLength(1);
+      expect(retries).toHaveLength(0);
+      expect(vi.getTimerCount()).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(3_000_000_000 - MAX_TIMER_DELAY_MS);
+      await expect(pending).resolves.toEqual([{ id: "a", text: "重试成功" }]);
+      expect(calls).toHaveLength(2);
+      expect(retries).toHaveLength(1);
+      expect(retries[0]?.delayMs).toBe(3_000_000_000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not report a retry that is cancelled during backoff", async () => {
+    vi.useFakeTimers();
+    try {
+      const retries: TranslationRetryInfo[] = [];
+      let attempts = 0;
+      const { provider, calls } = createProvider(
+        async () => {
+          attempts += 1;
+          return attempts === 1
+            ? jsonResponse({ error: "busy" }, 503)
+            : jsonResponse({ translation: "不应发生" });
+        },
+        {},
+        700,
+      );
+      const controller = new AbortController();
+      const pending = provider.translate(
+        {
+          ...request([item("a", "Hello.")]),
+          onRetry: (info) => retries.push(info),
+        },
+        controller.signal,
+      );
+      await vi.advanceTimersByTimeAsync(100);
+      expect(calls).toHaveLength(1);
+      expect(retries).toHaveLength(0);
+
+      controller.abort();
+      await expect(pending).rejects.toThrow(/取消/);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(calls).toHaveLength(1);
+      expect(retries).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not report a retry that is cancelled while waiting for a limiter slot", async () => {
+    vi.useFakeTimers();
+    try {
+      const retries: TranslationRetryInfo[] = [];
+      let limiterRuns = 0;
+      const limiter: RequestLimiter = {
+        limit: 1,
+        run<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+          limiterRuns += 1;
+          if (limiterRuns === 1) {
+            return task();
+          }
+          return new Promise<T>((_resolve, reject) => {
+            if (signal?.aborted) {
+              reject(new Error("翻译已取消"));
+              return;
+            }
+            signal?.addEventListener(
+              "abort",
+              () => reject(new Error("翻译已取消")),
+              { once: true },
+            );
+          });
+        },
+      };
+      let attempts = 0;
+      const { provider, calls } = createProvider(
+        async () => {
+          attempts += 1;
+          return attempts === 1
+            ? jsonResponse({ error: "busy" }, 503)
+            : jsonResponse({ translation: "不应发生" });
+        },
+        {},
+        0,
+        limiter,
+      );
+
+      const controller = new AbortController();
+      const pending = provider.translate(
+        {
+          ...request([item("a", "Hello.")]),
+          onRetry: (info) => retries.push(info),
+        },
+        controller.signal,
+      );
+      for (let tick = 0; tick < 50 && limiterRuns < 2; tick += 1) {
+        await Promise.resolve();
+      }
+      expect(limiterRuns).toBe(2);
+      expect(calls).toHaveLength(1);
+      expect(retries).toHaveLength(0);
+
+      controller.abort();
+      await expect(pending).rejects.toThrow(/取消/);
+      expect(calls).toHaveLength(1);
+      expect(retries).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps translating when the retry callback throws", async () => {
+    let attempts = 0;
+    const { provider, calls } = createProvider(async () => {
+      attempts += 1;
+      return attempts === 1
+        ? jsonResponse({ error: "busy" }, 503)
+        : jsonResponse({ translation: "重试成功" });
+    });
+
+    await expect(
+      provider.translate({
+        ...request([item("a", "Hello.")]),
+        onRetry: () => {
+          throw new Error("回调失败");
+        },
+      }),
+    ).resolves.toEqual([{ id: "a", text: "重试成功" }]);
+    expect(calls).toHaveLength(2);
+  });
+
+  it("does not call fetch when the first attempt is cancelled after a limiter grant", async () => {
+    const controller = new AbortController();
+    let limiterRuns = 0;
+    const limiter: RequestLimiter = {
+      limit: 1,
+      run<T>(task: () => Promise<T>): Promise<T> {
+        limiterRuns += 1;
+        // 模拟“已拿到槽位、任务执行前被取消”：先 abort 再执行 task。
+        controller.abort();
+        return task();
+      },
+    };
+    const { provider, calls } = createProvider(
+      async () => jsonResponse({ translation: "不应发生" }),
+      {},
+      0,
+      limiter,
+    );
+    const retries: TranslationRetryInfo[] = [];
+
+    await expect(
+      provider.translate(
+        {
+          ...request([item("a", "Hello.")]),
+          onRetry: (info) => retries.push(info),
+        },
+        controller.signal,
+      ),
+    ).rejects.toThrow(/取消/);
+
+    expect(limiterRuns).toBe(1);
+    expect(calls).toHaveLength(0);
+    expect(retries).toHaveLength(0);
+  });
+
+  it("reports the retry when fetchImpl throws synchronously on the retry dispatch", async () => {
+    const retries: TranslationRetryInfo[] = [];
+    let calls = 0;
+    const fetchImpl = (() => {
+      calls += 1;
+      if (calls === 1) {
+        return Promise.resolve(jsonResponse({ error: "busy" }, 429));
+      }
+      throw new Error("sync fetch failure");
+    }) as typeof fetch;
+    const provider = new GenericHttpTranslationProvider({
+      getConfig: () => ({ ...BASE_CONFIG }),
+      fetchImpl,
+      retryDelayMs: 0,
+    });
+
+    await expect(
+      provider.translate({
+        ...request([item("a", "Hello.")]),
+        onRetry: (info) => retries.push(info),
+      }),
+    ).rejects.toThrow(/sync fetch failure/);
+
+    expect(calls).toBe(2);
+    expect(retries).toHaveLength(1);
+    expect(retries[0]?.attempt).toBe(2);
+    expect(retries[0]?.status).toBe(429);
+    expect(retries[0]?.detail).toBe("HTTP 429 rate limit");
   });
 });

@@ -13,6 +13,7 @@ import {
   type OpenAIProviderOptions,
 } from "../src/translation/openaiProvider";
 import type {
+  ReviewRequest,
   TranslationItem,
   TranslationRequest,
 } from "../src/translation/types";
@@ -66,17 +67,48 @@ function completion(content: string, status = 200): Response {
   );
 }
 
+function httpFailure(
+  status: number,
+  headers: Record<string, string> = {},
+): Response {
+  return new Response(
+    JSON.stringify({ error: { message: `upstream failure ${status}` } }),
+    {
+      status,
+      headers: { "Content-Type": "application/json", ...headers },
+    },
+  );
+}
+
+function reviewRequest(): ReviewRequest {
+  return {
+    sourceLanguage: "en",
+    targetLanguage: "zh-CN",
+    glossary: [],
+    items: [
+      {
+        id: "b1",
+        kind: "paragraph",
+        headingPath: [],
+        sourceText: "Use the cache.",
+        targetText: "使用快取。",
+      },
+    ],
+  };
+}
+
 function configuredProvider(
   handler: (call: FetchCall) => Promise<Response>,
   config: Partial<OpenAIProviderConfig> = {},
   limiter?: RequestLimiter,
   onResponse?: OpenAIProviderOptions["onResponse"],
   onRetry?: OpenAIProviderOptions["onRetry"],
+  retryDelayMs = 0,
 ) {
   const calls: FetchCall[] = [];
   const provider = new OpenAITranslationProvider({
     getConfig: () => ({ ...BASE_CONFIG, ...config }),
-    retryDelayMs: 0,
+    retryDelayMs,
     limiter,
     onResponse,
     onRetry,
@@ -918,71 +950,14 @@ describe("OpenAITranslationProvider", () => {
     ]);
   });
 
-  it("retries once with missing glossary targets and uses the corrected result", async () => {
-    let attempt = 0;
-    const { provider, calls } = configuredProvider(async () => {
-      attempt += 1;
-      return completion(
-        JSON.stringify({
-          items: [
-            {
-              id: "b1",
-              text:
-                attempt === 1
-                  ? "下表汇总状态。"
-                  : "下面的表格汇总了状态。",
-            },
-          ],
-        }),
-      );
-    });
-
-    const results = await provider.translate({
-      ...request([item("b1", "The table below summarizes the state.")]),
-      glossary: [{ source: "table", target: "表格" }],
-    });
-
-    expect(results).toEqual([
-      { id: "b1", text: "下面的表格汇总了状态。" },
-    ]);
-    expect(calls).toHaveLength(2);
-    const body = JSON.parse(String(calls[1].init.body)) as {
-      messages: Array<{ role: string; content: string }>;
-    };
-    expect(body.messages[0].content).toContain(
-      'required glossary targets: [{"source":"table","target":"表格"}]',
-    );
-  });
-
-  it("accepts a result after one glossary retry still misses the target", async () => {
-    const { provider, calls } = configuredProvider(async () =>
-      completion('{"items":[{"id":"b1","text":"下表汇总状态。"}]}'),
-    );
-
-    const results = await provider.translate({
-      ...request([item("b1", "The table below summarizes the state.")]),
-      glossary: [{ source: "table", target: "表格" }],
-    });
-
-    expect(results).toEqual([{ id: "b1", text: "下表汇总状态。" }]);
-    expect(calls).toHaveLength(2);
-  });
-
-  it("reports glossary retry diagnostics without changing the result", async () => {
-    let attempt = 0;
+  it("does not retry a missing glossary target and keeps the first result", async () => {
     const retries: OpenAIRetryInfo[] = [];
-    const { provider } = configuredProvider(
+    let attempt = 0;
+    const { provider, calls } = configuredProvider(
       async () => {
         attempt += 1;
         return completion(
-          JSON.stringify({
-            items: [
-              {
-                id: "b1",
-                text: attempt === 1 ? "下表汇总状态。" : "下面的表格汇总了状态。",
-              },
-            ],
-          }),
+          JSON.stringify({ items: [{ id: "b1", text: "下表汇总状态。" }] }),
         );
       },
       {},
@@ -996,18 +971,33 @@ describe("OpenAITranslationProvider", () => {
       glossary: [{ source: "table", target: "表格" }],
     });
 
-    expect(results).toEqual([
-      { id: "b1", text: "下面的表格汇总了状态。" },
-    ]);
-    expect(retries).toEqual([
-      {
-        reasons: ["glossary"],
-        attempt: 2,
-        batchSize: 1,
-        itemIds: ["b1"],
-        detail: "missing 1 glossary target(s)",
-      },
-    ]);
+    expect(attempt).toBe(1);
+    expect(calls).toHaveLength(1);
+    expect(results).toEqual([{ id: "b1", text: "下表汇总状态。" }]);
+    expect(retries).toEqual([]);
+  });
+
+  it("does not send a glossary correction hint when the target stays missing", async () => {
+    const { provider, calls } = configuredProvider(async () =>
+      completion('{"items":[{"id":"b1","text":"下表汇总状态。"}]}'),
+    );
+
+    const results = await provider.translate({
+      ...request([item("b1", "The table below summarizes the state.")]),
+      glossary: [{ source: "table", target: "表格" }],
+    });
+
+    expect(results).toEqual([{ id: "b1", text: "下表汇总状态。" }]);
+    expect(calls).toHaveLength(1);
+    const body = JSON.parse(String(calls[0].init.body)) as {
+      messages: Array<{ role: string; content: string }>;
+    };
+    expect(body.messages[0].content).toContain(
+      "Required glossary for this batch",
+    );
+    expect(body.messages[0].content).not.toContain(
+      "did not use these required glossary targets",
+    );
   });
 
   it("reports review parse retry diagnostics", async () => {
@@ -1243,7 +1233,7 @@ describe("OpenAITranslationProvider", () => {
     expect(retries[0]?.detail).not.toContain("ghost");
   });
 
-  it("reports protected and glossary retry details with counts only", async () => {
+  it("reports protected retry details with counts only", async () => {
     const retries: OpenAIRetryInfo[] = [];
     let attempt = 0;
     const source = "Use `Translate Current File` with the table below.";
@@ -1279,13 +1269,50 @@ describe("OpenAITranslationProvider", () => {
       { id: "b1", text: "使用 `Translate Current File` 功能处理下面的表格。" },
     ]);
     expect(retries).toHaveLength(1);
-    expect(retries[0]?.reasons).toEqual(["protected", "glossary"]);
-    expect(retries[0]?.detail).toBe(
-      "missing 1 protected token(s); missing 1 glossary target(s)",
-    );
+    expect(retries[0]?.reasons).toEqual(["protected"]);
+    expect(retries[0]?.detail).toBe("missing 1 protected token(s)");
     const serialized = JSON.stringify(retries[0]);
     expect(serialized).not.toContain("Translate Current File");
     expect(serialized).not.toContain("翻译当前文件");
+  });
+
+  it("caps combined automatic retries at four requests", async () => {
+    const retries: OpenAIRetryInfo[] = [];
+    let attempt = 0;
+    const { provider, calls } = configuredProvider(
+      async () => {
+        attempt += 1;
+        if (attempt === 1) {
+          return completion('{"items":[]}');
+        }
+        if (attempt === 3) {
+          return httpFailure(500);
+        }
+        return completion(
+          JSON.stringify({
+            items: [{ id: "b1", text: "安装并更新暂存。" }],
+          }),
+        );
+      },
+      {},
+      undefined,
+      undefined,
+      (info) => retries.push(info),
+    );
+
+    const results = await provider.translate({
+      ...request([item("b1", "Use `npm install` to update the cache.")]),
+      glossary: [{ source: "cache", target: "缓存" }],
+    });
+
+    expect(calls).toHaveLength(4);
+    expect(results).toEqual([{ id: "b1", text: "安装并更新暂存。" }]);
+    expect(retries.map((info) => info.reasons)).toEqual([
+      ["validation"],
+      ["protected"],
+      ["http"],
+    ]);
+    expect(retries.map((info) => info.attempt)).toEqual([2, 3, 4]);
   });
 
   it("ignores retry callback exceptions while keeping the translation result", async () => {
@@ -1973,5 +2000,378 @@ describe("glossary and response helpers", () => {
     expect(message).not.toContain("plain-secret");
     expect(message).not.toContain("project-abcdef123");
     expect(message).toContain("Bearer ***");
+  });
+});
+
+describe("OpenAI provider retry lifecycle", () => {
+  const translateRequest = () => request([item("b1", "Hello.")]);
+
+  it("retries an empty review response once with the strict hint", async () => {
+    let attempt = 0;
+    const retries: OpenAIRetryInfo[] = [];
+    const { provider, calls } = configuredProvider(
+      async () => {
+        attempt += 1;
+        return completion(attempt === 1 ? "" : '{"annotations":[]}');
+      },
+      {},
+      undefined,
+      undefined,
+      (info) => retries.push(info),
+    );
+
+    await expect(provider.review(reviewRequest())).resolves.toEqual([]);
+
+    expect(calls).toHaveLength(2);
+    const body = JSON.parse(String(calls[1].init.body)) as {
+      messages: Array<{ role: string; content: string }>;
+    };
+    expect(body.messages[0].content).toContain("not a valid annotation list");
+    expect(retries).toEqual([
+      {
+        reasons: ["review-parse"],
+        attempt: 2,
+        batchSize: 1,
+        itemIds: ["b1"],
+        detail: "empty assistant content",
+      },
+    ]);
+  });
+
+  it("retries a still-invalid review response only once", async () => {
+    const retries: OpenAIRetryInfo[] = [];
+    const { provider, calls } = configuredProvider(
+      async () => completion('{"annotations":[{"id":"b1"}]}'),
+      {},
+      undefined,
+      undefined,
+      (info) => retries.push(info),
+    );
+
+    await expect(provider.review(reviewRequest())).rejects.toThrow();
+    expect(calls).toHaveLength(2);
+    expect(retries).toHaveLength(1);
+  });
+
+  it("does not hint-retry a review request on HTTP failure", async () => {
+    const { provider, calls } = configuredProvider(async () =>
+      httpFailure(500),
+    );
+
+    await expect(provider.review(reviewRequest())).rejects.toThrow(/HTTP 500/);
+    expect(calls).toHaveLength(1);
+  });
+
+  it("starts the review timeout after the limiter grants a slot", async () => {
+    vi.useFakeTimers();
+    try {
+      const limiter = new ConcurrencyLimiter(() => 1);
+      let releaseOccupant!: () => void;
+      const occupied = new Promise<void>((resolve) => {
+        releaseOccupant = resolve;
+      });
+      const occupying = limiter.run(async () => {
+        await occupied;
+      });
+      const { provider, calls } = configuredProvider(
+        async (call) => {
+          if (call.init.signal?.aborted) {
+            throw new DOMException("Aborted", "AbortError");
+          }
+          return completion('{"annotations":[]}');
+        },
+        { timeoutMs: 1_000 },
+        limiter,
+      );
+
+      const pending = provider.review(reviewRequest());
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(calls).toHaveLength(0);
+
+      releaseOccupant();
+      await occupying;
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(pending).resolves.toEqual([]);
+      expect(calls).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("starts the summary timeout after the limiter grants a slot", async () => {
+    vi.useFakeTimers();
+    try {
+      const limiter = new ConcurrencyLimiter(() => 1);
+      let releaseOccupant!: () => void;
+      const occupied = new Promise<void>((resolve) => {
+        releaseOccupant = resolve;
+      });
+      const occupying = limiter.run(async () => {
+        await occupied;
+      });
+      const { provider } = configuredProvider(
+        async (call) => {
+          if (call.init.signal?.aborted) {
+            throw new DOMException("Aborted", "AbortError");
+          }
+          return completion("Summarized.");
+        },
+        { timeoutMs: 1_000 },
+        limiter,
+      );
+
+      const pending = provider.summarize({
+        text: "# Workflow\n\nSteps.",
+        sourceLanguage: "en",
+        targetLanguage: "zh-CN",
+      });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(vi.getTimerCount()).toBe(0);
+
+      releaseOccupant();
+      await occupying;
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(pending).resolves.toMatchObject({ summary: "Summarized." });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("cancels a queued review request without timers or fetch", async () => {
+    vi.useFakeTimers();
+    try {
+      const limiter = new ConcurrencyLimiter(() => 1);
+      let releaseOccupant!: () => void;
+      const occupied = new Promise<void>((resolve) => {
+        releaseOccupant = resolve;
+      });
+      const occupying = limiter.run(async () => {
+        await occupied;
+      });
+      const { provider, calls } = configuredProvider(
+        async () => completion('{"annotations":[]}'),
+        { timeoutMs: 1_000 },
+        limiter,
+      );
+      const controller = new AbortController();
+      const pending = provider.review(reviewRequest(), controller.signal);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(calls).toHaveLength(0);
+      expect(vi.getTimerCount()).toBe(0);
+
+      controller.abort();
+      await expect(pending).rejects.toThrow(/已取消/);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(calls).toHaveLength(0);
+      releaseOccupant();
+      await occupying;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("honors Retry-After seconds before the HTTP retry", async () => {
+    vi.useFakeTimers();
+    try {
+      let calls = 0;
+      const { provider } = configuredProvider(
+        async () => {
+          calls += 1;
+          return calls === 1
+            ? httpFailure(429, { "Retry-After": "2" })
+            : completion('{"items":[{"id":"b1","text":"你好。"}]}');
+        },
+        {},
+        undefined,
+        undefined,
+        undefined,
+        700,
+      );
+
+      const pending = provider.translate(translateRequest());
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(calls).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(pending).resolves.toEqual([{ id: "b1", text: "你好。" }]);
+      expect(calls).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("honors a Retry-After HTTP-date before the HTTP retry", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    try {
+      const retryAt = new Date(2_000).toUTCString();
+      let calls = 0;
+      const { provider } = configuredProvider(
+        async () => {
+          calls += 1;
+          return calls === 1
+            ? httpFailure(503, { "Retry-After": retryAt })
+            : completion('{"items":[{"id":"b1","text":"你好。"}]}');
+        },
+        {},
+        undefined,
+        undefined,
+        undefined,
+        700,
+      );
+
+      const pending = provider.translate(translateRequest());
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(calls).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(pending).resolves.toEqual([{ id: "b1", text: "你好。" }]);
+      expect(calls).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("falls back to the local delay for an invalid Retry-After", async () => {
+    vi.useFakeTimers();
+    try {
+      let calls = 0;
+      const { provider } = configuredProvider(
+        async () => {
+          calls += 1;
+          return calls === 1
+            ? httpFailure(503, { "Retry-After": "later" })
+            : completion('{"items":[{"id":"b1","text":"你好。"}]}');
+        },
+        {},
+        undefined,
+        undefined,
+        undefined,
+        700,
+      );
+
+      const pending = provider.translate(translateRequest());
+      await vi.advanceTimersByTimeAsync(699);
+      expect(calls).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(pending).resolves.toEqual([{ id: "b1", text: "你好。" }]);
+      expect(calls).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not count a retry cancelled during backoff", async () => {
+    vi.useFakeTimers();
+    try {
+      const retries: OpenAIRetryInfo[] = [];
+      let calls = 0;
+      const { provider } = configuredProvider(
+        async () => {
+          calls += 1;
+          return httpFailure(503);
+        },
+        {},
+        undefined,
+        undefined,
+        (info) => retries.push(info),
+        700,
+      );
+      const controller = new AbortController();
+      const pending = provider.translate(translateRequest(), controller.signal);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(calls).toBe(1);
+
+      controller.abort();
+      await expect(pending).rejects.toThrow(/已取消/);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(calls).toBe(1);
+      expect(retries).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not count a retry cancelled while waiting for a slot", async () => {
+    const limiter = new ConcurrencyLimiter(() => 1);
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let releaseSecond!: () => void;
+    const secondGate = new Promise<void>((resolve) => {
+      releaseSecond = resolve;
+    });
+    const occupying = limiter.run(async () => {
+      await firstGate;
+    });
+    const retries: OpenAIRetryInfo[] = [];
+    let calls = 0;
+    const controller = new AbortController();
+    const { provider } = configuredProvider(
+      async () => {
+        calls += 1;
+        if (calls === 1) {
+          void limiter.run(async () => {
+            await secondGate;
+          });
+          return httpFailure(503);
+        }
+        return completion('{"items":[{"id":"b1","text":"你好。"}]}');
+      },
+      {},
+      limiter,
+      undefined,
+      (info) => retries.push(info),
+    );
+
+    const pending = provider.translate(translateRequest(), controller.signal);
+    releaseFirst();
+    for (let tick = 0; tick < 400; tick += 1) {
+      if (calls >= 1 && limiter.waitingCount >= 1) {
+        break;
+      }
+      await Promise.resolve();
+    }
+    expect(calls).toBe(1);
+    expect(limiter.waitingCount).toBe(1);
+
+    controller.abort();
+    await expect(pending).rejects.toThrow(/已取消/);
+    expect(calls).toBe(1);
+    expect(retries).toEqual([]);
+    releaseSecond();
+    await occupying;
+    await secondGate;
+  });
+
+  it("keeps the review retry when the retry callback throws", async () => {
+    let attempt = 0;
+    const { provider } = configuredProvider(
+      async () => {
+        attempt += 1;
+        return completion(attempt === 1 ? "" : '{"annotations":[]}');
+      },
+      {},
+      undefined,
+      undefined,
+      () => {
+        throw new Error("diagnostics boom");
+      },
+    );
+
+    await expect(provider.review(reviewRequest())).resolves.toEqual([]);
+    expect(attempt).toBe(2);
+  });
+
+  it("does not auto-retry a summary request", async () => {
+    const { provider, calls } = configuredProvider(async () => completion(""));
+
+    await expect(
+      provider.summarize({
+        text: "# Workflow\n\nSteps.",
+        sourceLanguage: "en",
+        targetLanguage: "zh-CN",
+      }),
+    ).rejects.toThrow();
+    expect(calls).toHaveLength(1);
   });
 });

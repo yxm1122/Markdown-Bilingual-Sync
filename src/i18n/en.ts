@@ -210,6 +210,7 @@ export const UI_TEXT = {
       "copy-stale": "Needs re-copy",
       "copy-pending": "Copy pending",
       deleted: "Translation locked",
+      skipped: "Skipped",
     },
     actions: {
       retranslate: "Retranslate",
@@ -240,6 +241,8 @@ export const UI_TEXT = {
       backTranslate: "Back-translate",
       backTranslateTitle:
         "Translate the target back to the source language and stage it as source changes",
+      markNoTranslate: "Mark as no-translate",
+      cancelNoTranslate: "Cancel no-translate",
       editHint: "Click content to edit the original Markdown",
       sourceEditHint:
         "After staging, click “Apply source changes” to write the file",
@@ -858,6 +861,7 @@ export const UI_TEXT = {
       summary: "Summary",
       markSynced: "Mark synchronized",
       deleteTranslation: "Delete translation",
+      noTranslate: "Skip translation",
     },
   },
   statusBar: {

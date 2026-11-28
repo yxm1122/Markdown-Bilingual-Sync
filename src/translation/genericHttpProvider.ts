@@ -22,6 +22,11 @@
 import { sanitizeRemoteMessage } from "./openaiProvider";
 import type { RequestLimiter } from "./concurrency";
 import {
+  parseRetryAfterMs,
+  resolveRetryDelayMs,
+  waitForRetry,
+} from "./retry";
+import {
   validateTranslationResult,
   type ConnectionTestResult,
   type TranslationChunkHandler,
@@ -30,6 +35,7 @@ import {
   type TranslationProvider,
   type TranslationRequest,
   type TranslationResultItem,
+  type TranslationRetryInfo,
 } from "./types";
 import { tError } from "../i18n/errors";
 import { UI_TEXT } from "../i18n";
@@ -109,12 +115,14 @@ class GenericHttpError extends Error {
   /**
    * @param message 可直接展示的本地化错误；@param retryable 是否可原样重试。
    * @param detail 具体但脱敏的诊断原因；@param status HTTP 状态码（如有）。
+   * @param retryAfterMs 响应头 Retry-After 解析出的毫秒数（仅可重试状态使用）。
    */
   constructor(
     message: string,
     readonly retryable = false,
     readonly detail?: string,
     readonly status?: number,
+    readonly retryAfterMs?: number,
   ) {
     super(message);
     this.name = "GenericHttpProviderError";
@@ -448,6 +456,7 @@ function createHttpError(
   status: number,
   body: string,
   apiKey: string,
+  retryAfterMs?: number,
 ): GenericHttpError {
   const detail = extractRemoteDetail(body, apiKey);
   const hint =
@@ -473,6 +482,7 @@ function createHttpError(
     RETRYABLE_STATUS.has(status),
     describeHttpFailure(status),
     status,
+    retryAfterMs,
   );
 }
 
@@ -540,32 +550,6 @@ function assertTranslated(
       tError("translation.httpEchoedSource"),
     );
   }
-}
-
-/**
- * 可取消等待：ms<=0 立即完成；signal 触发时清除定时器并以“翻译已取消”拒绝。
- * 监听器只注册一次并在完成时移除。
- */
-function delay(milliseconds: number, signal?: AbortSignal): Promise<void> {
-  if (milliseconds <= 0) {
-    return Promise.resolve();
-  }
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(new Error(tError("common.translationCancelled")));
-      return;
-    }
-    let timer: ReturnType<typeof setTimeout>;
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(new Error(tError("common.translationCancelled")));
-    };
-    timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, milliseconds);
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
 }
 
 /**
@@ -817,9 +801,27 @@ export class GenericHttpTranslationProvider implements TranslationProvider {
     return this.limiter ? this.limiter.run(task, signal) : task();
   }
 
+  /** 上报已实际发出的补试；诊断回调异常不得影响翻译。 */
+  private reportRetry(
+    request: TranslationRequest,
+    retryInfo?: TranslationRetryInfo,
+  ): void {
+    if (!retryInfo) {
+      return;
+    }
+    try {
+      request.onRetry?.(retryInfo);
+    } catch {
+      /* 诊断不应中断翻译 */
+    }
+  }
+
   /**
-   * 翻译单个块：最多重试 1 次可重试错误（等待可被 signal 取消），
+   * 翻译单个块：最多重试 1 次可重试错误（退避可被 signal 取消，且不占 limiter 槽位），
    * 然后执行未翻译防护。返回 trim 后的译文。
+   *
+   * 补试诊断只在补试的 fetch 真正发出后上报：退避中或等待 limiter 槽位时取消，
+   * 既不上报也不计入补试；等待同时尊重 Retry-After（秒数或 HTTP-date）。
    * @throws GenericHttpError、配置错误或“翻译已取消”。
    */
   private async translateItem(
@@ -828,11 +830,25 @@ export class GenericHttpTranslationProvider implements TranslationProvider {
     item: TranslationItem,
     signal?: AbortSignal,
   ): Promise<string> {
-    let attempt = 0;
+    /** 待发出的补试：诊断与实际等待；只有 fetch 真正调用后才消费并上报。 */
+    let pendingRetry:
+      | { info: TranslationRetryInfo; delayMs: number }
+      | undefined;
     for (;;) {
+      if (pendingRetry) {
+        // 共享等待分段计时；退避不占用 limiter 槽位，取消时直接抛出。
+        await waitForRetry(pendingRetry.delayMs, signal);
+      }
       try {
         const text = await this.runLimited(
-          () => this.requestOnce(config, request, item, signal),
+          () =>
+            this.requestOnce(
+              config,
+              request,
+              item,
+              signal,
+              pendingRetry?.info,
+            ),
           signal,
         );
         assertTranslated(
@@ -846,26 +862,30 @@ export class GenericHttpTranslationProvider implements TranslationProvider {
         if (signal?.aborted) {
           throw new Error(tError("common.translationCancelled"));
         }
+        // pendingRetry 存在说明补试已安排/已发出，每块最多补试一次。
         if (
+          !pendingRetry &&
           error instanceof GenericHttpError &&
-          error.retryable &&
-          attempt < 1
+          error.retryable
         ) {
-          attempt += 1;
-          try {
-            request.onRetry?.({
+          const delayMs = resolveRetryDelayMs(
+            this.retryDelayMs,
+            error.retryAfterMs,
+          );
+          pendingRetry = {
+            delayMs,
+            info: {
               reasons: ["http"],
-              attempt: attempt + 1,
+              attempt: 2,
               batchSize: 1,
               itemIds: [item.id],
-              delayMs: this.retryDelayMs,
-              ...(error.status !== undefined ? { status: error.status } : {}),
+              delayMs,
+              ...(error.status !== undefined
+                ? { status: error.status }
+                : {}),
               detail: error.detail ?? "HTTP request failed",
-            });
-          } catch {
-            /* 诊断不应中断翻译 */
-          }
-          await delay(this.retryDelayMs, signal);
+            },
+          };
           continue;
         }
         throw error;
@@ -878,7 +898,8 @@ export class GenericHttpTranslationProvider implements TranslationProvider {
    *
    * 渲染顺序：变量 -> endpoint（apiKey 做 URL 编码）-> headers -> body；
    * 内部 AbortController 同时响应外部 signal 与 timeoutMs，finally 负责清理定时器与监听器；
-   * 外部取消优先于超时报告。
+   * 外部取消优先于超时报告。若传入 retryInfo，则在 fetch 已实际调用后上报补试诊断
+   * （同步 throw 也算一次已发出的尝试）。
    *
    * @returns 原始响应文本经 extractTranslation 解析后的译文。
    * @throws GenericHttpError（已脱敏）、配置错误或“翻译已取消”。
@@ -888,6 +909,7 @@ export class GenericHttpTranslationProvider implements TranslationProvider {
     request: TranslationRequest,
     item: TranslationItem,
     signal?: AbortSignal,
+    retryInfo?: TranslationRetryInfo,
   ): Promise<string> {
     const values = {
       ...this.templateValues(request, item),
@@ -910,15 +932,34 @@ export class GenericHttpTranslationProvider implements TranslationProvider {
     }
 
     try {
-      const response = await this.fetchImpl(endpoint, {
-        method: config.method,
-        headers,
-        body,
-        signal: controller.signal,
-      });
+      // limiter 授权后、任务真正执行前也可能被取消：此时不再调用 fetch。
+      if (signal?.aborted) {
+        throw new Error(tError("common.translationCancelled"));
+      }
+      // 先真正调用 fetch，再上报补试诊断（同步 throw 也算一次已发出的尝试），
+      // 避免回调里取消后出现“已计数但请求未发出”。
+      let fetchPromise: Promise<Response>;
+      try {
+        fetchPromise = this.fetchImpl(endpoint, {
+          method: config.method,
+          headers,
+          body,
+          signal: controller.signal,
+        });
+      } catch (syncError) {
+        this.reportRetry(request, retryInfo);
+        throw syncError;
+      }
+      this.reportRetry(request, retryInfo);
+      const response = await fetchPromise;
       const responseText = await response.text();
       if (!response.ok) {
-        throw createHttpError(response.status, responseText, config.apiKey);
+        throw createHttpError(
+          response.status,
+          responseText,
+          config.apiKey,
+          parseRetryAfterMs(response.headers.get("Retry-After")),
+        );
       }
       return extractTranslation(responseText, config);
     } catch (error) {

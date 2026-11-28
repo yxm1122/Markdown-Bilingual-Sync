@@ -57,6 +57,7 @@ interface TargetOnlyView {
 import {
   type BlockKind,
   type BlockStatus,
+  type CacheDocument,
   type MarkdownBlock,
   type ParsedMarkdown,
 } from "../markdown/types";
@@ -118,6 +119,20 @@ export interface PreviewBlockView {
   canEditTarget: boolean;
   /** 是否可回译：有缓存、可翻译且译文非空。 */
   canBackTranslate: boolean;
+  /**
+   * 用户是否已把该块标记为「不翻译」。
+   *
+   * 标记只位于缓存锚点；块的正文与模式保留为取消后的恢复备份。标记期间译文栏
+   * 展示当前原文（由当前原文投影），而不是缓存里的旧译文。
+   */
+  noTranslate?: boolean;
+  /**
+   * 是否允许切换「不翻译」标记。
+   *
+   * 真实原文块为 true（包括暂存编辑的块，由 UI 在 sourcePending 时禁用操作）；
+   * 待插入、译文独占与已暂存删除的块为 false。
+   */
+  canToggleNoTranslate?: boolean;
   /** 本机批注；有批注时 UI 显示块级标记。 */
   annotations?: AnnotationView[];
 }
@@ -130,7 +145,7 @@ export interface PreviewCounts {
   stale: number;
   human: number;
   untranslated: number;
-  /** 复制类状态（copy / copy-stale / copy-pending）。 */
+  /** 复制类状态（copy / copy-stale / copy-pending），以及标记为不翻译的块。 */
   copy: number;
   /** 尚未参与过翻译的用户批注数；同步会把这些块拉进队列。 */
   pendingAnnotations: number;
@@ -399,6 +414,7 @@ function renderPendingInsertion(
     canMarkSynced: false,
     canEditTarget: false,
     canBackTranslate: false,
+    canToggleNoTranslate: false,
   };
 }
 
@@ -441,7 +457,91 @@ function renderStandaloneTarget(
     canMarkSynced: false,
     canEditTarget: true,
     canBackTranslate: true,
+    canToggleNoTranslate: false,
   };
+}
+
+// ---- 不翻译块的译文栏投影 ----
+
+/**
+ * 按块替换译文文档正文后整体重渲染，用于把「不翻译」块投影为当前原文。
+ *
+ * 为什么不逐块复用 `sourceHtml`：
+ * - 原文与译文渲染实例使用不同的 id 前缀（`src-` / `tgt-`），直接复用会让标题、
+ *   脚注在两栏出现重复 DOM id；
+ * - 脚注定义必须先被整篇文档的 token 收集，才能得到正确的编号与回链；
+ * - 标题、列表、表格等块级语法仍应由 markdown-it 按整篇文档渲染。
+ *
+ * @param md 译文渲染实例（`tgt-` 前缀）。
+ * @param cache 解析后的译文缓存；`cleanedText` 保留行号，便于按块区间替换。
+ * @param replacements 缓存块索引 -> 该项目投影使用的当前原文 Markdown。
+ * @returns 以「缓存块索引」为键的 HTML 映射与整篇脚注 HTML。
+ * @remarks 没有投影时保持既有渲染路径，避免任何行为漂移。
+ */
+function renderProjectedTargetDocument(
+  md: MarkdownIt,
+  cache: CacheDocument,
+  replacements: ReadonlyMap<number, string>,
+): RenderedDocument {
+  if (replacements.size === 0) {
+    return renderParsedDocument(md, cache.cleanedText, {
+      frontmatter: cache.frontmatter,
+      blocks: cache.blocks.map((item) => item.block),
+    }, "tgt");
+  }
+  const lines = normalizeNewlines(cache.cleanedText).split("\n");
+  const projectedLines: string[] = [];
+  // 缓存块索引 -> 该块在投影文本中的行区间（0 基、半开）。
+  const ranges = new Map<number, { start: number; end: number }>();
+  const ordered = [...cache.blocks].sort(
+    (left, right) => left.block.startLine - right.block.startLine,
+  );
+  let cursor = 0;
+  for (const cached of ordered) {
+    const { startLine, endLine } = cached.block;
+    // 解析结果理论上不会重叠；防御性跳过，避免重复插入同一段。
+    if (startLine < cursor) {
+      continue;
+    }
+    projectedLines.push(...lines.slice(cursor, startLine));
+    const start = projectedLines.length;
+    const replacement = replacements.get(cached.block.index);
+    if (replacement === undefined) {
+      projectedLines.push(...lines.slice(startLine, endLine));
+    } else {
+      // 标记后的原文可能重新排版：行数变化不影响后续块，因为下标整体后移。
+      projectedLines.push(...normalizeNewlines(replacement).split("\n"));
+    }
+    ranges.set(cached.block.index, { start, end: projectedLines.length });
+    cursor = endLine;
+  }
+  projectedLines.push(...lines.slice(cursor));
+  const projectedText = projectedLines.join("\n");
+  const parsed = parseMarkdownDocument(projectedText, md);
+  const rendered = renderParsedDocument(md, projectedText, parsed, "tgt");
+
+  // 把投影后重新解析出的块按起始行归回原缓存块；一个替换片段若裂成多个块则拼接。
+  const htmlByIndex = new Map<number, string>();
+  for (const block of parsed.blocks) {
+    const html = rendered.htmlByIndex.get(block.index);
+    if (!html) {
+      continue;
+    }
+    for (const [index, range] of ranges) {
+      if (block.startLine >= range.start && block.startLine < range.end) {
+        htmlByIndex.set(index, `${htmlByIndex.get(index) ?? ""}${html}`);
+        break;
+      }
+    }
+  }
+  // 替换片段没有产出任何块（例如脚注定义被收集进脚注区）时保留空 HTML，
+  // 调用方会按空译文渲染占位符。
+  for (const index of ranges.keys()) {
+    if (!htmlByIndex.has(index)) {
+      htmlByIndex.set(index, "");
+    }
+  }
+  return { htmlByIndex, footnoteHtml: rendered.footnoteHtml };
 }
 
 // ---- 模型组装 ----
@@ -479,13 +579,6 @@ export function buildPreviewModel(input: PreviewModelInput): PreviewModel {
   const cache = input.cacheText
     ? parseCacheDocument(input.cacheText, targetMd)
     : undefined;
-  // 译文按「清洗掉锚点行」的文本渲染，行号仍与缓存文件一致。
-  const targetRendered = cache
-    ? renderParsedDocument(targetMd, cache.cleanedText, {
-        frontmatter: cache.frontmatter,
-        blocks: cache.blocks.map((item) => item.block),
-      }, "tgt")
-    : { htmlByIndex: new Map<number, string>(), footnoteHtml: "" };
 
   // ---- 对齐与块状态 ----
   // 无缓存时用一个空文档参与对齐，得到全部「未翻译 / 待复制」的状态。
@@ -503,6 +596,30 @@ export function buildPreviewModel(input: PreviewModelInput): PreviewModel {
   );
   const headingPaths = buildHeadingPaths(source.blocks);
   const warnings = new Set(alignment.warnings);
+  const pending = input.pendingSource;
+
+  // ---- 译文栏投影：标记为「不翻译」的块改用当前原文 ----
+  // 缓存里的旧译文只是取消标记后的恢复备份，不能泄漏到预览与导出。
+  // 投影按整篇文档重渲染，脚注定义/引用与标题 id 才能与单栏一致。
+  const projectedSourceByCacheIndex = new Map<number, string>();
+  for (const aligned of alignment.blocks) {
+    if (aligned.cache?.anchor.noTranslate !== true) {
+      continue;
+    }
+    const pendingEdit = pending?.edits.get(aligned.source.index);
+    projectedSourceByCacheIndex.set(
+      aligned.cache.block.index,
+      pendingEdit?.text ?? aligned.source.raw,
+    );
+  }
+  // 译文按「清洗掉锚点行」的文本渲染，行号仍与缓存文件一致；有投影时整体重渲染。
+  const targetRendered = cache
+    ? renderProjectedTargetDocument(
+        targetMd,
+        cache,
+        projectedSourceByCacheIndex,
+      )
+    : { htmlByIndex: new Map<number, string>(), footnoteHtml: "" };
 
   // ---- 状态计数：与 align.ts 的 deriveStatus 一一对应 ----
   // 状态推导规则（由缓存锚点与源块哈希决定）：
@@ -518,7 +635,6 @@ export function buildPreviewModel(input: PreviewModelInput): PreviewModel {
   let stale = 0;
   let human = 0;
   let copy = 0;
-  const pending = input.pendingSource;
   const pendingSourceCount = pending
     ? pending.edits.size +
       pending.deletions.size +
@@ -619,7 +735,13 @@ export function buildPreviewModel(input: PreviewModelInput): PreviewModel {
   // ---- 真实块：按对齐结果逐块生成视图 ----
   for (const aligned of alignment.blocks) {
     const status = aligned.status;
-    if (status === "untranslated") {
+    // 标记优先于底层 mode（human / deleted）与过期状态：展示与导出都取当前原文，
+    // 计数按「复制」口径，且不继承人工/过期保护语义（核心已归一为 false，这里再兜底）。
+    const skipped =
+      status === "skipped" || aligned.cache?.anchor.noTranslate === true;
+    if (skipped) {
+      copy += 1;
+    } else if (status === "untranslated") {
       untranslated += 1;
     } else if (status === "stale") {
       stale += 1;
@@ -641,10 +763,23 @@ export function buildPreviewModel(input: PreviewModelInput): PreviewModel {
     const sourceHtml = pendingEdit
       ? sourceMd.render(pendingEdit.text, { docId: "src" })
       : sourceRendered.htmlByIndex.get(aligned.source.index) ?? "";
-    const deletedBlock = status === "deleted";
+    const deletedBlock = !skipped && status === "deleted";
+    // 标记为「不翻译」时，译文栏改用当前原文的投影；缓存的旧译文仅作恢复备份。
+    const skipTargetIndex = skipped ? aligned.cache?.block.index : undefined;
+    const skipText = skipped
+      ? projectedSourceByCacheIndex.get(skipTargetIndex ?? -1) ??
+        pendingEdit?.text ??
+        aligned.source.raw
+      : "";
+    const projectedHtml =
+      skipTargetIndex !== undefined
+        ? targetRendered.htmlByIndex.get(skipTargetIndex)
+        : undefined;
     // 译文已标记删除时不渲染缓存正文（缓存里是删除标记，不应展示）。
-    const targetHtml =
-      !deletedBlock && aligned.cache
+    const targetHtml = skipped
+      ? projectedHtml ??
+        targetMd.render(skipText, { docId: "tgt" })
+      : !deletedBlock && aligned.cache
         ? targetRendered.htmlByIndex.get(aligned.cache.block.index) ?? ""
         : "";
     // 两侧都没有 HTML 的块（例如未被 token 覆盖的合并块）直接跳过；
@@ -657,36 +792,48 @@ export function buildPreviewModel(input: PreviewModelInput): PreviewModel {
       key: aligned.key,
       blockIndex: aligned.source.index,
       kind: aligned.source.kind,
-      status,
-      statusLabel: STATUS_LABELS[status],
+      status: skipped ? "skipped" : status,
+      statusLabel: skipped
+        ? STATUS_LABELS.skipped
+        : STATUS_LABELS[status],
       headingPath: path.join(" › "),
       sourceLine: aligned.source.startLine + 1,
       sourceHtml,
       targetHtml,
       sourceRaw: pendingEdit?.text ?? aligned.source.raw,
-      targetRaw: deletedBlock ? "" : aligned.cache?.block.raw ?? "",
+      targetRaw: skipped
+        ? skipText
+        : deletedBlock
+          ? ""
+          : aligned.cache?.block.raw ?? "",
       sourceHash: aligned.source.hash,
       cacheId: aligned.cache?.anchor.id,
       cacheDst: aligned.cache?.anchor.dst,
       sourcePending,
       sourceDeleted,
-      human: aligned.human,
-      stale: aligned.stale,
+      human: skipped ? false : aligned.human,
+      stale: skipped ? false : aligned.stale,
       hasCache: Boolean(aligned.cache),
-      canRetranslate: aligned.source.translatable,
+      canRetranslate: !skipped && aligned.source.translatable,
       // 仅「有缓存且原文已变化」的块允许直接接受当前译文。
       canMarkSynced:
+        !skipped &&
         Boolean(aligned.cache) &&
         (status === "stale" || status === "human-stale"),
       canEditTarget:
+        !skipped &&
         !deletedBlock &&
         Boolean(aligned.cache) &&
         aligned.source.translatable,
       canBackTranslate:
+        !skipped &&
         !deletedBlock &&
         Boolean(aligned.cache) &&
         aligned.source.translatable &&
         Boolean(aligned.cache?.block.raw.trim()),
+      // 真实原文块都可标记（暂存编辑/删除由 UI 另行禁用）；虚拟块不可。
+      canToggleNoTranslate: !sourceDeleted,
+      noTranslate: skipped ? true : undefined,
     });
     // 源块之后的插入与独占块紧跟在它后面，保证阅读顺序。
     appendInsertions(
@@ -764,6 +911,7 @@ export function buildPreviewModel(input: PreviewModelInput): PreviewModel {
         const autoApplicable =
           !block.human &&
           block.status !== "deleted" &&
+          block.status !== "skipped" &&
           !block.status.startsWith("copy");
         if (
           !stale &&

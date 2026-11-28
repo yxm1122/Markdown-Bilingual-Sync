@@ -239,14 +239,14 @@ export interface ReviewRequest {
   brief?: TranslationBrief;
   glossary: GlossaryEntry[];
   items: ReviewItem[];
-  /** 自动重试诊断；Provider 在重试前调用。 */
+  /** 自动重试诊断；Provider 实际调用补试 fetch 时上报，等待/排队期间取消不计数。 */
   onRetry?: TranslationRetryReporter;
 }
 
 /** Provider 自动重试的诊断信息；用于任务悬浮详情与输出日志。 */
 export interface TranslationRetryInfo {
   reasons: readonly string[];
-  /** 即将发出的尝试序号（1 基，首次请求为 1；首试失败后的重试为 2）。 */
+  /** 本次已实际调用 fetch 的尝试序号（1 基，首次请求为 1；首次补试为 2）。 */
   attempt: number;
   batchSize?: number;
   /** 本次重试涉及的块 id；合并请求中为复合 id。 */
@@ -262,7 +262,7 @@ export interface TranslationRetryInfo {
   detail?: string;
 }
 
-/** Provider 自动重试回调；回调异常不得影响翻译。 */
+/** Provider 自动重试回调；只统计已实际调用 fetch 的补试，回调异常不得影响翻译。 */
 export type TranslationRetryReporter = (
   info: TranslationRetryInfo,
 ) => void;
@@ -282,7 +282,7 @@ export interface TranslationRequest {
   brief?: TranslationBrief;
   /** 可选只读邻块上下文；只用于单块请求。 */
   context?: TranslationContext;
-  /** 自动重试诊断；Provider 在重试前调用。 */
+  /** 自动重试诊断；Provider 实际调用补试 fetch 时上报，等待/排队期间取消不计数。 */
   onRetry?: TranslationRetryReporter;
 }
 
@@ -325,7 +325,7 @@ export interface SummaryRequest {
    * 仅用于在不修改生产规则的前提下对比候选提示词。
    */
   systemPrompt?: string;
-  /** 自动重试诊断；Provider 在重试前调用。 */
+  /** 自动重试诊断；仅在 Provider 确实发出补试时上报；当前摘要策略没有自动重试。 */
   onRetry?: TranslationRetryReporter;
 }
 

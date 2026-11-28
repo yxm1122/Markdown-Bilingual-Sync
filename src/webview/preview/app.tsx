@@ -93,6 +93,34 @@ function blockSelectionSignature(block: PreviewBlockView): string {
   ].join("|");
 }
 
+/**
+ * 批量覆盖性操作的可用块：不翻译标记优先于宿主能力字段，避免批量入口覆盖用户标记。
+ */
+function bulkEligible(block: PreviewBlockView, action: BulkAction): boolean {
+  if (block.noTranslate === true) {
+    return false;
+  }
+  switch (action) {
+    case "retranslate":
+      return block.canRetranslate && block.status !== "deleted";
+    case "review":
+      return (
+        block.hasCache &&
+        block.canRetranslate &&
+        !block.human &&
+        block.status !== "deleted" &&
+        block.status !== "untranslated" &&
+        Boolean(block.targetRaw.trim())
+      );
+    case "backTranslate":
+      return block.canBackTranslate;
+    case "markSynced":
+      return block.canMarkSynced;
+    case "deleteTranslation":
+      return block.hasCache && block.status !== "deleted";
+  }
+}
+
 /** 多选/拖选时命中的块 key；只认带 data-key 的块或分栏单元格。 */
 function selectionKeyFromTarget(target: EventTarget | null): string | null {
   if (!(target instanceof Element)) {
@@ -206,6 +234,7 @@ const STATUS_COLORS: Record<string, string> = {
   "copy-stale": "var(--vscode-editorWarning-foreground)",
   "copy-pending": "var(--vscode-descriptionForeground)",
   deleted: "var(--vscode-errorForeground)",
+  skipped: "var(--vscode-descriptionForeground)",
 };
 
 const STATUS_ICONS: Record<string, string> = {
@@ -218,6 +247,7 @@ const STATUS_ICONS: Record<string, string> = {
   "copy-stale": "copy",
   "copy-pending": "copy",
   deleted: "trash",
+  skipped: "eye-closed",
 };
 
 function Icon({ name, size }: { name: string; size?: number }) {
@@ -3267,7 +3297,12 @@ function PaneContent(props: {
   }
 
   const canEditSource = !isTarget && !isStandalone && !isDeleted && !props.readonly;
-  const canEditTarget = isTarget && block.canEditTarget && !isDeleted && !props.readonly;
+  const canEditTarget =
+    isTarget &&
+    block.canEditTarget &&
+    !block.noTranslate &&
+    !isDeleted &&
+    !props.readonly;
   const stale = isTarget && (block.status === "stale" || block.status === "human-stale");
   const body = (
     <Fragment>
@@ -3358,7 +3393,7 @@ function handleContentClick(
   if (!isTarget && props.block.standaloneTargetId) {
     return;
   }
-  if (isTarget && !props.block.canEditTarget) {
+  if (isTarget && (!props.block.canEditTarget || props.block.noTranslate)) {
     return;
   }
   props.onStartEdit(props.block, props.side);
@@ -4627,27 +4662,14 @@ export function App(props: { boot: BootData; text: UiCatalog }) {
     setRevealRequest(null);
   }, [host.model.blocks, revealRequest]);
   const selectionCounts = useMemo<Record<BulkAction, number>>(() => {
-    const reviewable = (block: PreviewBlockView) =>
-      block.hasCache &&
-      block.canRetranslate &&
-      !block.human &&
-      block.status !== "deleted" &&
-      block.status !== "untranslated" &&
-      Boolean(block.targetRaw.trim());
+    const count = (action: BulkAction) =>
+      selectedBlocks.filter((block) => bulkEligible(block, action)).length;
     return {
-      retranslate: selectedBlocks.filter(
-        (block) => block.canRetranslate && block.status !== "deleted",
-      ).length,
-      review: selectedBlocks.filter(reviewable).length,
-      backTranslate: selectedBlocks.filter(
-        (block) => block.canBackTranslate,
-      ).length,
-      markSynced: selectedBlocks.filter(
-        (block) => block.canMarkSynced,
-      ).length,
-      deleteTranslation: selectedBlocks.filter(
-        (block) => block.hasCache && block.status !== "deleted",
-      ).length,
+      retranslate: count("retranslate"),
+      review: count("review"),
+      backTranslate: count("backTranslate"),
+      markSynced: count("markSynced"),
+      deleteTranslation: count("deleteTranslation"),
     };
   }, [selectedBlocks]);
 
@@ -4974,7 +4996,9 @@ export function App(props: { boot: BootData; text: UiCatalog }) {
         }
       }
     }
-    const payload: BlockSelection[] = current.map((block) => ({
+    // 批量覆盖性操作跳过「不翻译」等能力不足的块；宿主仍会做同样校验。
+    const targets = current.filter((block) => bulkEligible(block, action));
+    const payload: BlockSelection[] = targets.map((block) => ({
       blockIndex: block.blockIndex,
       ...(block.sourceHash ? { sourceHash: block.sourceHash } : {}),
       ...(block.cacheId ? { cacheId: block.cacheId } : {}),
@@ -5211,7 +5235,7 @@ export function App(props: { boot: BootData; text: UiCatalog }) {
       items.push(
         { label: text.preview.actions.editSource, icon: "edit", disabled: locked, onSelect: () => startEdit(block, "source") },
       );
-      if (block.canRetranslate) {
+      if (block.canRetranslate && !block.noTranslate) {
         items.push({
           label: block.status === "deleted" ? text.preview.actions.resumeTranslate : block.hasCache ? text.preview.actions.retranslate : text.preview.actions.translate,
           icon: "refresh",
@@ -5226,7 +5250,7 @@ export function App(props: { boot: BootData; text: UiCatalog }) {
       });
     }
     if (includeTarget) {
-      if (block.status === "deleted") {
+      if (block.status === "deleted" && !block.noTranslate) {
         items.push({
           label: text.preview.actions.undoDelete,
           icon: "history",
@@ -5234,7 +5258,7 @@ export function App(props: { boot: BootData; text: UiCatalog }) {
           onSelect: () => sendMessage({ type: "undoDeleteTargetBlock", blockIndex: block.blockIndex }),
         });
       } else {
-        if (block.canEditTarget) {
+        if (block.canEditTarget && !block.noTranslate) {
           items.push({
             label: text.preview.actions.editTarget,
             icon: "edit",
@@ -5242,14 +5266,14 @@ export function App(props: { boot: BootData; text: UiCatalog }) {
             onSelect: () => startEdit(block, "target"),
           });
         }
-        if (block.canMarkSynced) {
+        if (block.canMarkSynced && !block.noTranslate) {
           items.push({
             label: text.preview.actions.markSynced,
             icon: "check",
             onSelect: () => sendMessage({ type: "markSynced", blockIndex: block.blockIndex }),
           });
         }
-        if (block.canBackTranslate) {
+        if (block.canBackTranslate && !block.noTranslate) {
           items.push({
             label: text.preview.actions.backTranslate,
             icon: "arrow-swap",
@@ -5273,12 +5297,20 @@ export function App(props: { boot: BootData; text: UiCatalog }) {
             onSelect: () => startInsert(block.blockIndex, "target"),
           },
           { separator: true },
-          {
-            label: text.preview.actions.deleteTranslation,
-            icon: "trash",
-            disabled: block.status === "deleted",
-            onSelect: () => sendMessage({ type: "deleteTargetBlock", blockIndex: block.blockIndex }),
-          },
+          ...(block.noTranslate
+            ? []
+            : [
+                {
+                  label: text.preview.actions.deleteTranslation,
+                  icon: "trash",
+                  disabled: block.status === "deleted",
+                  onSelect: () =>
+                    sendMessage({
+                      type: "deleteTargetBlock",
+                      blockIndex: block.blockIndex,
+                    }),
+                },
+              ]),
           {
             label: text.preview.actions.deleteBlock,
             icon: "trash",
@@ -5287,6 +5319,30 @@ export function App(props: { boot: BootData; text: UiCatalog }) {
           },
         );
       }
+    }
+    if (block.canToggleNoTranslate) {
+      const marked = block.noTranslate === true;
+      items.push(
+        { separator: true },
+        {
+          label: marked
+            ? text.preview.actions.cancelNoTranslate
+            : text.preview.actions.markNoTranslate,
+          icon: marked ? "eye" : "eye-closed",
+          // 暂存中的原文或正在运行的任务下菜单项保留但不可用。
+          disabled: locked || block.sourcePending,
+          onSelect: () => {
+            sendMessage({
+              type: "setNoTranslate",
+              blockIndex: block.blockIndex,
+              noTranslate: !marked,
+              ...(block.sourceHash ? { sourceHash: block.sourceHash } : {}),
+              ...(block.cacheId ? { cacheId: block.cacheId } : {}),
+              ...(block.cacheDst ? { cacheDst: block.cacheDst } : {}),
+            });
+          },
+        },
+      );
     }
     const counts = annotationCounts(block);
     items.push(

@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.2] - 2026-11-28
+
+### Added
+
+- Mark any source block as **do not translate** from its three-dot menu; the preview and exports use the current source verbatim, sync and retranslation skip the block, and marking again restores the previous translation, lock, or pending state without calling the translation API.
+
+### Changed
+
+- Missing glossary targets no longer trigger an automatic corrective retry; glossary entries are still sent with the first request and remain available to the manual consistency check.
+- Remove the block-state diagram from the Chinese and English READMEs and document the reversible source-only flag, its restoration behavior, and alignment limits.
+
+### Fixed
+
+- Retry empty review responses once with the strict hint instead of failing immediately.
+- Start review and summary request timeouts only after a concurrency slot is granted, so queueing no longer consumes the request timeout or dispatches with an aborted signal.
+- Honor `Retry-After` (seconds or HTTP date) for retry delays, keeping the local backoff as a minimum and segmenting long waits.
+- Count and log a retry only after its fetch is actually dispatched; cancelling during backoff or queueing no longer inflates the task retry count.
+
 ## [0.17.1] - 2026-11-15
 
 ### Added

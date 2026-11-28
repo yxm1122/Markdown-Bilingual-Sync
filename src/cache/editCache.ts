@@ -13,9 +13,14 @@
  *
  * 与其他模块的关系：`syncService` 的所有单块操作都经过这里；`anchors` 提供解析与
  * 序列化，`deletedMarker` 提供删除墓碑内容。
+ *
+ * 本模块还导出 `setCachedBlockNoTranslate`：纯函数地把某个原文块标记/取消“不翻译”，
+ * 只做解析、行级拼接与结构校验，不读写文件、不调用 Provider。
  */
 import type { MarkdownIt } from "markdown-it";
+import { alignDocument } from "../markdown/align";
 import { parseCacheDocument, serializeAnchor } from "../markdown/anchors";
+import { parseMarkdownDocument } from "../markdown/segmenter";
 import type {
   AnchorMode,
   AnchoredBlock,
@@ -24,7 +29,7 @@ import type {
   CacheDocument,
   MarkdownBlock,
 } from "../markdown/types";
-import { normalizeNewlines } from "../util/hash";
+import { blockHash, newBlockId, normalizeNewlines } from "../util/hash";
 import { normalizeBlockContent } from "../util/text";
 import { tError } from "../i18n/errors";
 
@@ -101,6 +106,8 @@ export function replaceCachedBlock(input: ReplaceCachedBlockInput): EditedCache 
     src: input.sourceHash,
     dst: input.target.anchor.dst,
     mode: input.mode,
+    // 单块写回不得顺手丢掉“不翻译”标记；正文/模式的变更只影响取消后的备份内容。
+    ...(input.target.anchor.noTranslate === true ? { noTranslate: true } : {}),
   };
   replaceAnchorLine(lines, input.target.anchorLine, draftAnchor);
   // 替换块覆盖的行；内容行数可变，但锚点位于其上方，行号不受影响。
@@ -184,4 +191,232 @@ export function markCachedBlockSynced(input: MarkSyncedInput): EditedCache {
     throw new Error(tError("cache.markSyncedUnparsable"));
   }
   return { text, anchor, block: finalBlock.block };
+}
+
+// ---- 标记为不翻译 ----
+
+/** setCachedBlockNoTranslate 的输入。 */
+export interface SetCachedBlockNoTranslateInput {
+  /** 与切块、缓存解析共享的 markdown-it 实例。 */
+  md: MarkdownIt;
+  /** 当前原文文本。 */
+  sourceText: string;
+  /** 当前缓存文本；缺省或空串视为尚未生成缓存。 */
+  cacheText?: string;
+  /** 原文块序号（MarkdownBlock.index，不含 frontmatter）。 */
+  blockIndex: number;
+  /** true 表示标记为不翻译；false 表示取消标记。 */
+  noTranslate: boolean;
+}
+
+/**
+ * setCachedBlockNoTranslate 的结果。
+ *
+ * 只返回新的缓存文本，不伪造 anchor / block 字段；调用方（SyncService）负责持久化。
+ */
+export interface SetCachedBlockNoTranslateResult {
+  /** 完整缓存文本，可直接交给 CacheStore.write。 */
+  text: string;
+  /** text 是否真的发生变化；重复标记/取消时为 false。 */
+  changed: boolean;
+  /** 该块处理后的最终标记状态，供宿主回显。 */
+  noTranslate: boolean;
+}
+
+/** 空缓存文档；与 sync 中“无缓存文本”的表示保持一致。 */
+function emptyCacheDocument(): CacheDocument {
+  return {
+    blocks: [],
+    targetBlocks: [],
+    untracked: [],
+    orphanAnchors: [],
+    cleanedText: "",
+    warnings: [],
+    frontmatter: undefined,
+  };
+}
+
+/** 解析编辑后的缓存并确认结构仍然可信：无未跟踪块，且锚点出现/消失符合预期。 */
+function assertParsedAfterEdit(
+  text: string,
+  md: MarkdownIt,
+  expect: { anchorId: string; present: boolean },
+): void {
+  const parsed = parseCacheDocument(text, md);
+  if (parsed.untracked.length > 0) {
+    throw new Error(tError("cache.untrackedContent"));
+  }
+  const found = parsed.blocks.some((item) => item.anchor.id === expect.anchorId);
+  if (found !== expect.present) {
+    throw new Error(tError("cache.unparsable"));
+  }
+}
+
+/** 新条目的唯一 id：避免与缓存中已有锚点（含 target 与孤儿）重复。 */
+function uniqueAnchorId(cache: CacheDocument): string {
+  const used = new Set<string>();
+  for (const item of cache.blocks) {
+    used.add(item.anchor.id);
+  }
+  for (const item of cache.targetBlocks) {
+    used.add(item.anchor.id);
+  }
+  for (const anchor of cache.orphanAnchors) {
+    used.add(anchor.id);
+  }
+  let id = newBlockId();
+  while (used.has(id)) {
+    id = newBlockId();
+  }
+  return id;
+}
+
+/** 按原文顺序找到该块之后最近的已缓存原文块；没有后继时返回 undefined。 */
+function nextCachedBlock(
+  alignment: ReturnType<typeof alignDocument>,
+  blockIndex: number,
+): AnchoredBlock | undefined {
+  for (const item of alignment.blocks) {
+    if (item.source.index <= blockIndex) {
+      continue;
+    }
+    if (item.cache) {
+      return item.cache;
+    }
+  }
+  return undefined;
+}
+
+/** 把新条目插到后继块锚点之前；没有后继时追加到缓存末尾。 */
+function insertEntry(
+  cacheText: string,
+  next: AnchoredBlock | undefined,
+  anchor: BlockAnchor,
+  content: string,
+): string {
+  const entryLines = [serializeAnchor(anchor), "", ...content.split("\n")];
+  const lines = normalizeNewlines(cacheText).split("\n");
+  if (next) {
+    // 后继锚点前已有空行分隔；条目内部再补一行空行，保持“锚点 + 空行 + 正文”。
+    lines.splice(next.anchorLine, 0, ...entryLines, "");
+    return lines.join("\n");
+  }
+  while (lines.length > 0 && lines[lines.length - 1] === "") {
+    lines.pop();
+  }
+  if (lines.length > 0) {
+    lines.push("");
+  }
+  lines.push(...entryLines);
+  return lines.join("\n") + "\n";
+}
+
+/** 移除一个条目：锚点行、正文行与紧随其后的分隔空行；其他块保持原样。 */
+function removeEntry(cacheText: string, target: AnchoredBlock): string {
+  const lines = normalizeNewlines(cacheText).split("\n");
+  let end = target.block.endLine;
+  while (end < lines.length && lines[end].trim() === "") {
+    end += 1;
+  }
+  lines.splice(target.anchorLine, end - target.anchorLine);
+  return lines.join("\n");
+}
+
+/**
+ * 标记/取消某个原文块的“不翻译”状态。纯函数：只 parse + align + 行级拼接，
+ * 不读写文件、不调用 Provider、不触发整文同步。
+ *
+ * 标记：
+ * - 已有缓存：只给锚点加 noTranslate: true，保留 mode / 正文 / src / dst（含手改证据）；
+ * - 尚未缓存：仅为该块插入一条 copy + flag 条目（src 取当前原文哈希），位置在后继
+ *   原文块的锚点之前，没有后继则追加到末尾；不触碰其他块、target-only、摘要与 frontmatter。
+ *
+ * 取消：
+ * - 已有 auto / human / deleted 备份：只移除 flag，恢复原译文与锁定/墓碑状态；
+ * - 由标记创建的 copy + flag（source 可翻译）：移除该条目，恢复“待翻译”；
+ * - source 本身不可翻译的天然 copy：只移除 flag，仍保持 copy。
+ *
+ * 幂等：目标状态已成立时返回 changed: false 且 text 与输入完全一致。结构异常
+ * （未跟踪块、写回后无法定位）会抛本地化错误，调用方不得写盘。
+ */
+export function setCachedBlockNoTranslate(
+  input: SetCachedBlockNoTranslateInput,
+): SetCachedBlockNoTranslateResult {
+  const cacheText = input.cacheText ?? "";
+  const source = parseMarkdownDocument(input.sourceText, input.md);
+  const sourceBlock = source.blocks.find(
+    (block) => block.index === input.blockIndex,
+  );
+  if (!sourceBlock) {
+    throw new Error(tError("cache.targetMissing"));
+  }
+  const cache = cacheText
+    ? parseCacheDocument(cacheText, input.md)
+    : emptyCacheDocument();
+  assertEditable(cache);
+  const alignment = alignDocument(source.blocks, cache);
+  const aligned = alignment.blocks.find(
+    (item) => item.source.index === input.blockIndex,
+  );
+  const target = aligned?.cache;
+
+  if (!input.noTranslate) {
+    if (!target || target.anchor.noTranslate !== true) {
+      return { text: cacheText, changed: false, noTranslate: false };
+    }
+    if (target.anchor.mode === "copy" && sourceBlock.translatable) {
+      // 该条目由“标记为不翻译”创建，取消后应回到待翻译，而不是残留一份 copy。
+      const text = removeEntry(cacheText, target);
+      assertParsedAfterEdit(text, input.md, {
+        anchorId: target.anchor.id,
+        present: false,
+      });
+      return { text, changed: true, noTranslate: false };
+    }
+    const { noTranslate: _ignored, ...anchor } = target.anchor;
+    const lines = normalizeNewlines(cacheText).split("\n");
+    replaceAnchorLine(lines, target.anchorLine, anchor);
+    const text = lines.join("\n");
+    assertParsedAfterEdit(text, input.md, {
+      anchorId: anchor.id,
+      present: true,
+    });
+    return { text, changed: true, noTranslate: false };
+  }
+
+  if (target) {
+    if (target.anchor.noTranslate === true) {
+      return { text: cacheText, changed: false, noTranslate: true };
+    }
+    const anchor: BlockAnchor = { ...target.anchor, noTranslate: true };
+    const lines = normalizeNewlines(cacheText).split("\n");
+    replaceAnchorLine(lines, target.anchorLine, anchor);
+    const text = lines.join("\n");
+    assertParsedAfterEdit(text, input.md, {
+      anchorId: anchor.id,
+      present: true,
+    });
+    return { text, changed: true, noTranslate: true };
+  }
+
+  // 尚未缓存：只创建这一块的 copy 备份与 flag，不调用整文同步。
+  const anchor: BlockAnchor = {
+    id: uniqueAnchorId(cache),
+    kind: sourceBlock.kind,
+    src: sourceBlock.hash,
+    dst: blockHash(sourceBlock.kind, sourceBlock.raw),
+    mode: "copy",
+    noTranslate: true,
+  };
+  const text = insertEntry(
+    cacheText,
+    nextCachedBlock(alignment, input.blockIndex),
+    anchor,
+    sourceBlock.raw,
+  );
+  assertParsedAfterEdit(text, input.md, {
+    anchorId: anchor.id,
+    present: true,
+  });
+  return { text, changed: true, noTranslate: true };
 }

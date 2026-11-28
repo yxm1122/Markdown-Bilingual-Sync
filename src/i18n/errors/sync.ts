@@ -5,6 +5,16 @@ import type { ErrorMessage } from "./types";
 
 export const SYNC_ERRORS = [
   {
+    key: "sync.blockNoTranslate",
+    en: "This block is marked Do not translate. Unmark it before changing its translation.",
+    zh: "此块已标记为不翻译，请先取消标记再修改译文。",
+  },
+  {
+    key: "sync.purposeNoTranslate",
+    en: "changing the do-not-translate setting",
+    zh: "设置不翻译标记",
+  },
+  {
     key: "sync.missingStableAnchor",
     en: "Block {index} is missing a stable anchor id.",
     zh: "块 {index} 缺少稳定的锚点 id。",

@@ -46,6 +46,7 @@ export type TaskOperation =
   | "backtranslate"
   | "summary"
   | "markSynced"
+  | "noTranslate"
   | "deleteTranslation";
 
 /** 判断任务是否已结束（partial 也是终态，不再接受进度或取消回调）。 */

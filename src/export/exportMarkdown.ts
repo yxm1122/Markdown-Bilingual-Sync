@@ -4,6 +4,8 @@
  * 职责：把“原文 + 译文缓存”合成为单语译文文档：按原文块顺序输出，
  * 机器/人工译文取缓存对应块，不可翻译块复制原文，译文锁定块（target）按锚点插到
  * 对应原文之后（`t-<hash>`）、文档开头（`start`）或末尾（找不到原文时）。
+ * 用户标记为“不翻译”的块一律输出**当前原文**：缓存里的旧译文只是取消标记后的
+ * 恢复备份，不得泄漏到导出结果。
  *
  * 关键不变量：
  * - 纯函数：不读写文件、不打日志，所有内容通过 input 传入、通过 result 返回；
@@ -30,8 +32,8 @@ import { tError } from "../i18n/errors";
 /**
  * 导出统计。各项互斥计数（同一块只归入一类）：
  * translated=最新机器译文，stale=过期机器译文，human=人工/锁定译文，
- * humanStale=原文已变的人工译文，copied=不可翻译块复制，missing=缺译文回退原文，
- * deleted=译文已删除（不写入文件）。
+ * humanStale=原文已变的人工译文，copied=不可翻译块复制或“不翻译”块输出原文，
+ * missing=缺译文回退原文，deleted=译文已删除（不写入文件）。
  */
 export interface ExportStats {
   translated: number;
@@ -201,9 +203,14 @@ export function buildExportMarkdown(
   // start 锚点的 target 永远在最前面（frontmatter 之后）。
   emitTargets("");
   for (const aligned of alignment.blocks) {
-    // 按状态选择输出内容：删除块不输出；不可翻译块复制原文；其余取缓存译文。
+    // 按状态选择输出内容：不翻译块输出当前原文；删除块不输出；不可翻译块复制原文；
+    // 其余取缓存译文。
     let content = "";
-    if (aligned.cache && aligned.status === "deleted") {
+    if (aligned.cache?.anchor.noTranslate === true) {
+      // 标记优先于底层 mode（human / deleted）与过期状态：缓存内容不参与本次导出。
+      content = aligned.source.raw;
+      stats.copied += 1;
+    } else if (aligned.cache && aligned.status === "deleted") {
       stats.deleted += 1;
     } else if (!aligned.source.translatable) {
       content = aligned.source.raw;

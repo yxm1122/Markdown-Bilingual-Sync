@@ -62,6 +62,9 @@ export function isAnchorMode(value: unknown): value is AnchorMode {
  *
  * `id` 限制 64 字符、`src`/`dst` 限制 128 字符，字符集只允许字母数字和 `-_`，
  * 这样锚点可以安全地写回单行注释，也不会携带换行等破坏结构的字符。
+ *
+ * 注意：`noTranslate` 不参与这里的整体校验——它只是可选的用户标记，任何非法类型
+ * 都应被忽略而不是让整条锚点失效；`parseAnchorLine` 会把非 `true` 的值剥掉。
  */
 export function isBlockAnchor(value: unknown): value is BlockAnchor {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -95,7 +98,15 @@ export function parseAnchorLine(line: string): BlockAnchor | null {
   } catch {
     return null;
   }
-  return isBlockAnchor(parsed) ? parsed : null;
+  if (!isBlockAnchor(parsed)) {
+    return null;
+  }
+  // 只信任布尔 true 的“不翻译”标记：旧缓存缺失该字段、false 或任何非法类型
+  // 都按“未标记”处理，且不因此丢弃整条有效锚点。
+  if (parsed.noTranslate !== true) {
+    delete (parsed as { noTranslate?: unknown }).noTranslate;
+  }
+  return parsed;
 }
 
 /** 判断一行是否“看起来像”锚点（前缀匹配），用于区分格式损坏的锚点与普通内容。 */
@@ -115,6 +126,8 @@ export function serializeAnchor(anchor: BlockAnchor): string {
     src: anchor.src,
     dst: anchor.dst,
     mode: anchor.mode,
+    // canonical 格式只在 true 时写出，缺省/false 一律不序列化，保持旧缓存格式不变。
+    ...(anchor.noTranslate === true ? { noTranslate: true } : {}),
   });
   return `<!-- mbs:${payload} -->`;
 }

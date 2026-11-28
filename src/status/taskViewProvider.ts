@@ -209,6 +209,8 @@ export function operationLabel(operation: TaskOperation | undefined): string {
       return UI_TEXT.taskPanel.operations.summary;
     case "markSynced":
       return UI_TEXT.taskPanel.operations.markSynced;
+    case "noTranslate":
+      return UI_TEXT.taskPanel.operations.noTranslate;
     case "deleteTranslation":
       return UI_TEXT.taskPanel.operations.deleteTranslation;
     default:
